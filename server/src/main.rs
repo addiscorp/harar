@@ -11,6 +11,8 @@ mod screen;
 mod ssh;
 mod store;
 mod template;
+#[allow(dead_code)] // the seal lands before harar serves the Simien unseal protocol; the handler will call it
+mod unseal;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
