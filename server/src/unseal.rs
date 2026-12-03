@@ -33,7 +33,7 @@ use p256::elliptic_curve::rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::fmt;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The protocol version whose unseal answers are sealed with ML-KEM too.
 pub const PROTOCOL_VERSION: u64 = 2;
@@ -177,8 +177,10 @@ impl Throwaway {
     }
 
     /// Opens the share sealed to these keys for `context`. A seal without its
-    /// ML-KEM half is `ClassicalOnly`, never opened with P-256 alone.
-    pub fn open(&self, sealed: &Sealed, context: &[u8]) -> Result<Zeroizing<Vec<u8>>, SealError> {
+    /// ML-KEM half is `ClassicalOnly`, never opened with P-256 alone. It
+    /// consumes the keys: one request, one answer, and the keys are wiped when
+    /// this returns, whatever it returns.
+    pub fn open(self, sealed: &Sealed, context: &[u8]) -> Result<Zeroizing<Vec<u8>>, SealError> {
         let kem = sealed.kem.as_deref().ok_or(SealError::ClassicalOnly)?;
         let epk = decode("epk", &sealed.epk)?;
         let kem = decode("kem", kem)?;
@@ -205,10 +207,16 @@ impl Throwaway {
 /// harar-side sender.
 pub fn seal(to: &[u8], to_kem: &[u8], plaintext: &[u8], context: &[u8]) -> Result<Sealed, SealError> {
     let ek = kem_public(to_kem)?;
-    let (kem, mlkem) = ek.encapsulate();
+    let (kem, mut mlkem) = ek.encapsulate();
     let mut iv = [0u8; 12];
     OsRng.fill_bytes(&mut iv);
-    seal_parts(to, to_kem, &p256::SecretKey::random(&mut OsRng), &kem, mlkem.into(), iv, plaintext, context)
+    let secret: Result<&[u8; 32], _> = mlkem.as_slice().try_into();
+    let sealed = match secret {
+        Ok(secret) => seal_parts(to, to_kem, &p256::SecretKey::random(&mut OsRng), &kem, secret, iv, plaintext, context),
+        Err(_) => Err(SealError::Malformed("an ML-KEM-768 shared key is 32 bytes")),
+    };
+    mlkem.as_mut_slice().zeroize();
+    sealed
 }
 
 /// The seal from its random parts: the ephemeral P-256 key, the ML-KEM
@@ -219,16 +227,15 @@ fn seal_parts(
     to_kem: &[u8],
     ephemeral: &p256::SecretKey,
     kem: &Ciphertext,
-    mlkem: [u8; 32],
+    mlkem: &[u8; 32],
     iv: [u8; 12],
     plaintext: &[u8],
     context: &[u8],
 ) -> Result<Sealed, SealError> {
     use p256::elliptic_curve::sec1::ToEncodedPoint;
-    let mlkem = Zeroizing::new(mlkem);
     let epk = ephemeral.public_key().to_encoded_point(false).as_bytes().to_vec();
     let ecdh = ecdh(ephemeral, &p256_public(to)?);
-    let key = hybrid_key(&ecdh, &mlkem, &Transcript { epk: &epk, to, to_kem, kem: kem.as_slice() }, context)?;
+    let key = hybrid_key(&ecdh, mlkem, &Transcript { epk: &epk, to, to_kem, kem: kem.as_slice() }, context)?;
     let ct = Aes256Gcm::new(key.as_slice().into())
         .encrypt(Nonce::from_slice(&iv), Payload { msg: plaintext, aad: context })
         .map_err(|_| SealError::Malformed("AES-GCM refused the plaintext"))?;
@@ -264,6 +271,13 @@ mod tests {
         serde_json::from_str(include_str!("unseal/seal-v2.json")).unwrap()
     }
 
+    impl Throwaway {
+        /// The same keys again: `open` consumes them, and a test opens more than once.
+        fn twin(&self) -> Self {
+            Self { ec: self.ec.clone(), kem: DecapsulationKey::from_seed(self.kem.to_seed().unwrap()) }
+        }
+    }
+
     fn throwaway_of(v: &Vector) -> Throwaway {
         let seed: Seed = b(&v.throwaway_kem_seed).as_slice().try_into().unwrap();
         Throwaway {
@@ -295,7 +309,7 @@ mod tests {
                 &t.kem_public(),
                 &ephemeral,
                 &kem,
-                mlkem.into(),
+                &mlkem.into(),
                 iv,
                 &b(&v.plaintext),
                 &b(&v.context),
@@ -313,8 +327,8 @@ mod tests {
         let t = Throwaway::generate();
         let context = [9u8; 32];
         let sealed = seal(&t.ec_public(), &t.kem_public(), b"the person's share", &context).unwrap();
-        assert_eq!(t.open(&sealed, &context).unwrap().as_slice(), b"the person's share");
-        assert_eq!(t.open(&sealed, &[8u8; 32]), Err(SealError::Open));
+        assert_eq!(t.twin().open(&sealed, &context).unwrap().as_slice(), b"the person's share");
+        assert_eq!(t.twin().open(&sealed, &[8u8; 32]), Err(SealError::Open));
 
         // Each half is needed: the right P-256 key with another ML-KEM key,
         // or the right ML-KEM key with another P-256 key, opens nothing.
@@ -367,7 +381,7 @@ mod tests {
         let mut sealed = seal(&t.ec_public(), &t.kem_public(), b"share", &context).unwrap();
         // What an old app sends has no ML-KEM half: never opened with P-256 alone.
         sealed.kem = None;
-        assert_eq!(t.open(&sealed, &context), Err(SealError::ClassicalOnly));
+        assert_eq!(t.twin().open(&sealed, &context), Err(SealError::ClassicalOnly));
         // The same, as it arrives on the wire.
         let v1: Sealed = serde_json::from_str(r#"{"epk":"BA","iv":"AAAAAAAAAAAAAAAA","ct":"AA"}"#).unwrap();
         assert_eq!(t.open(&v1, &context), Err(SealError::ClassicalOnly));
@@ -384,9 +398,9 @@ mod tests {
         let context = [9u8; 32];
         let good = seal(&t.ec_public(), &t.kem_public(), b"share", &context).unwrap();
         let short_kem = Sealed { kem: Some(B64.encode([0u8; 1087])), ..good.clone() };
-        assert!(matches!(t.open(&short_kem, &context), Err(SealError::Malformed(_))));
+        assert!(matches!(t.twin().open(&short_kem, &context), Err(SealError::Malformed(_))));
         let compressed = Sealed { epk: B64.encode([2u8; 33]), ..good.clone() };
-        assert!(matches!(t.open(&compressed, &context), Err(SealError::Malformed(_))));
+        assert!(matches!(t.twin().open(&compressed, &context), Err(SealError::Malformed(_))));
         assert!(seal(&t.ec_public(), &[0u8; 1183], b"share", &context).is_err());
     }
 }
