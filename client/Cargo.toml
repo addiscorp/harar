@@ -21,12 +21,17 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "net", "sync", "rt", "macros"] }
 p256 = { version = "0.13", features = ["ecdsa", "std"] }
 sha2 = "0.10"
-# HTTPS for harar edges (docs/edge.md), only with the `edge` feature.
-ureq = { version = "3.4.2", default-features = false, features = ["rustls"], optional = true }
+# HTTPS for harar edges (docs/edge.md), only with the `edge` feature. rustls
+# runs on aws-lc-rs, never ring, for the hybrid post-quantum key exchange
+# X25519MLKEM768 (addiscorp/audit#117); `edge::tls_config()` hands it to ureq.
+ureq = { version = "3.4.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"], optional = true }
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"], optional = true }
 
 [features]
 # A vault at a harar edge: harar::edge(url, token).
-edge = ["dep:ureq"]
+edge = ["dep:ureq", "dep:rustls"]
 
 [dev-dependencies]
 tempfile = "3"
+# tests/edge_post_quantum.rs: a local TLS server with a throwaway certificate.
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }

@@ -22,6 +22,19 @@ use std::time::Duration;
 /// How long the edge has to answer.
 const TIMEOUT: Duration = Duration::from_secs(60);
 
+/// The rustls provider every harar HTTPS client uses: aws-lc-rs, which offers
+/// the hybrid post-quantum key exchange X25519MLKEM768 first (falling back to
+/// X25519), never ring, which has X25519 only and leaves recorded traffic to an
+/// edge open to decryption later (addiscorp/audit#117).
+pub fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
+/// ureq's TLS settings for harar's HTTPS clients, with [`crypto_provider`].
+pub fn tls_config() -> ureq::tls::TlsConfigBuilder {
+    ureq::tls::TlsConfig::builder().unversioned_rustls_crypto_provider(crypto_provider())
+}
+
 /// A harar edge, at `url` (`https://harar-edge.<you>.workers.dev`, or http
 /// to this machine), with a service token, read from the platform's secrets.
 pub fn edge(url: &str, token: &str) -> Result<EdgeVault, VaultClientError> {
@@ -87,7 +100,12 @@ impl EdgeSecrets<'_> {
 
 fn ask(vault: &EdgeVault, refs: &[String]) -> Result<Vec<String>, VaultClientError> {
     let what = if refs.len() == 1 { refs[0].clone() } else { format!("{} references", refs.len()) };
-    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(TIMEOUT)).build().into();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_global(Some(TIMEOUT))
+        .tls_config(tls_config().build())
+        .build()
+        .into();
     let body = serde_json::to_vec(&json!({ "refs": refs })).map_err(VaultClientError::Json)?;
     let mut response = agent
         .post(&format!("{}/v1/resolve", vault.edge))

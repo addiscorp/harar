@@ -695,6 +695,7 @@ fn send(url: &str, method: &str, path: &str, body: Option<&Value>, device: Optio
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(30)))
+        .tls_config(harar::edge::tls_config().build())
         .build()
         .into();
     let full = format!("{url}{path}");
