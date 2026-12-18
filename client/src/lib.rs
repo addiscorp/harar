@@ -315,6 +315,43 @@ impl VaultClient {
         self.ask(&PrimaryRequest::Decide { actor, action }).await?.decision.ok_or_else(|| VaultClientError::InvalidResponse("no decision".into()))
     }
 
+    /// Generates a new ML-DSA-65 (FIPS 204) signing key inside `harar agent`.
+    /// The 32-byte private seed never leaves the agent.
+    pub async fn sign_keygen(&self, name: &str) -> Result<primary::SigningKeyInfo, VaultClientError> {
+        self.ask(&PrimaryRequest::SignKeygen { name: name.into() })
+            .await?
+            .signing_key
+            .ok_or_else(|| VaultClientError::InvalidResponse("no signing_key".into()))
+    }
+
+    /// Exports the ML-DSA-65 public key for `name` from `harar agent`.
+    pub async fn sign_pubkey(&self, name: &str) -> Result<primary::SigningKeyInfo, VaultClientError> {
+        self.ask(&PrimaryRequest::SignPubkey { name: name.into() })
+            .await?
+            .signing_key
+            .ok_or_else(|| VaultClientError::InvalidResponse("no signing_key".into()))
+    }
+
+    /// Lists ML-DSA-65 signing keys held in `harar agent` (names and public keys, never seeds).
+    pub async fn sign_list(&self) -> Result<Vec<primary::SigningKeyInfo>, VaultClientError> {
+        Ok(self.ask(&PrimaryRequest::SignList).await?.signing_keys.unwrap_or_default())
+    }
+
+    /// Deterministically signs `message` with FIPS 204 `context` (at most 255 bytes)
+    /// using the ML-DSA-65 key `name` inside `harar agent`.
+    pub async fn sign(&self, name: &str, message: &[u8], context: &[u8]) -> Result<primary::SignatureReply, VaultClientError> {
+        let message_b64 = base64::engine::general_purpose::STANDARD.encode(message);
+        let context_b64 = if context.is_empty() {
+            String::new()
+        } else {
+            base64::engine::general_purpose::STANDARD.encode(context)
+        };
+        self.ask(&PrimaryRequest::Sign { name: name.into(), message_b64, context_b64 })
+            .await?
+            .signature
+            .ok_or_else(|| VaultClientError::InvalidResponse("no signature".into()))
+    }
+
     async fn ask(&self, request: &PrimaryRequest) -> Result<PrimaryResponse, VaultClientError> {
         let mut stream = UnixStream::connect(&self.socket_path).await.map_err(VaultClientError::Io)?;
         let bytes = serde_json::to_vec(request).map_err(VaultClientError::Json)?;
@@ -437,5 +474,44 @@ mod tests {
     fn vault_finds_the_agent_where_harar_agent_listens() {
         assert_eq!(vault().socket_path, default_agent_socket());
         assert_eq!(default_agent_socket(), agent_dir().join("agent.sock"));
+    }
+
+    #[tokio::test]
+    async fn signing_methods_send_expected_agent_requests() {
+        let (_dir, socket, mut requests) = harar(|r| match r["op"].as_str() {
+            Some("sign_keygen") => r#"{"ok":true,"signing_key":{"name":"gild-root","algorithm":"ml-dsa-65","ml_dsa_65":"aa"}}"#.into(),
+            Some("sign_pubkey") => r#"{"ok":true,"signing_key":{"name":"gild-root","algorithm":"ml-dsa-65","ml_dsa_65":"aa"}}"#.into(),
+            Some("sign_list") => r#"{"ok":true,"signing_keys":[{"name":"gild-root","algorithm":"ml-dsa-65","ml_dsa_65":"aa"}]}"#.into(),
+            Some("sign") => r#"{"ok":true,"signature":{"algorithm":"ml-dsa-65","ml_dsa_65":"bb"}}"#.into(),
+            _ => r#"{"ok":false,"error":"bad_request"}"#.into(),
+        })
+        .await;
+        let v = VaultClient::from_socket_path(&socket);
+
+        let key = v.sign_keygen("gild-root").await.unwrap();
+        assert_eq!(key.name, "gild-root");
+        assert_eq!(key.algorithm, "ml-dsa-65");
+        assert_eq!(requests.recv().await.unwrap(), serde_json::json!({ "op": "sign_keygen", "name": "gild-root" }));
+
+        let pubkey = v.sign_pubkey("gild-root").await.unwrap();
+        assert_eq!(pubkey.ml_dsa_65, "aa");
+        assert_eq!(requests.recv().await.unwrap(), serde_json::json!({ "op": "sign_pubkey", "name": "gild-root" }));
+
+        let list = v.sign_list().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(requests.recv().await.unwrap(), serde_json::json!({ "op": "sign_list" }));
+
+        let sig = v.sign("gild-root", b"hello", b"gild-trust/v1/entry").await.unwrap();
+        assert_eq!(sig.algorithm, "ml-dsa-65");
+        assert_eq!(sig.ml_dsa_65, "bb");
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            serde_json::json!({
+                "op": "sign",
+                "name": "gild-root",
+                "message_b64": "aGVsbG8=",
+                "context_b64": "Z2lsZC10cnVzdC92MS9lbnRyeQ=="
+            })
+        );
     }
 }

@@ -75,6 +75,41 @@ pub enum PrimaryRequest {
     /// zone (`<org>.zone.*`), what an identity provider puts in `groups`.
     /// Not registered: `not_found`. Allowed by `approve actors.show`.
     ActorShow { actor: Name },
+    /// Generate a new ML-DSA-65 (FIPS 204) signing key inside the per-user
+    /// agent's vault; the 32-byte seed never leaves the agent. A primary
+    /// refuses signing requests.
+    SignKeygen { name: String },
+    /// Export the ML-DSA-65 public key for `name` from the per-user agent.
+    SignPubkey { name: String },
+    /// List ML-DSA-65 signing keys held in the per-user agent (names and public keys).
+    SignList,
+    /// Deterministically sign a base64-encoded message with an optional
+    /// base64-encoded FIPS 204 context (at most 255 bytes) inside the per-user
+    /// agent.
+    Sign {
+        name: String,
+        message_b64: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        context_b64: String,
+    },
+}
+
+/// Public metadata of an ML-DSA-65 signing key held by `harar agent` (never its
+/// private seed).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SigningKeyInfo {
+    pub name: String,
+    pub algorithm: String,
+    /// Lowercase-hex encoded ML-DSA-65 public key (1952 bytes / 3904 hex chars).
+    pub ml_dsa_65: String,
+}
+
+/// An ML-DSA-65 deterministic signature produced inside `harar agent`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureReply {
+    pub algorithm: String,
+    /// Lowercase-hex encoded ML-DSA-65 signature (3309 bytes / 6618 hex chars).
+    pub ml_dsa_65: String,
 }
 
 /// A member of the org, as `actor_show` answers.
@@ -208,6 +243,15 @@ pub struct PrimaryResponse {
     /// For `actor_show`: the member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<ActorView>,
+    /// For `sign_keygen` and `sign_pubkey`: the signing key's public metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key: Option<SigningKeyInfo>,
+    /// For `sign_list`: every ML-DSA-65 signing key in the agent's vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_keys: Option<Vec<SigningKeyInfo>>,
+    /// For `sign`: the deterministic ML-DSA-65 signature.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<SignatureReply>,
 }
 
 /// Something a person should know about their own account, kept a week.
@@ -265,5 +309,19 @@ mod tests {
         assert!(!map.narrows());
         let json = serde_json::to_string(&PrimaryRequest::PolicyChange { change: map.clone() }).unwrap();
         assert_eq!(serde_json::from_str::<PrimaryRequest>(&json).unwrap(), PrimaryRequest::PolicyChange { change: map });
+    }
+
+    #[test]
+    fn signing_requests_and_replies_serialize_cleanly() {
+        let keygen = PrimaryRequest::SignKeygen { name: "gild-root".into() };
+        assert_eq!(serde_json::to_value(&keygen).unwrap(), serde_json::json!({ "op": "sign_keygen", "name": "gild-root" }));
+        assert_eq!(serde_json::from_str::<PrimaryRequest>(r#"{"op":"sign_list"}"#).unwrap(), PrimaryRequest::SignList);
+        let sign = PrimaryRequest::Sign { name: "gild-root".into(), message_b64: "aGVsbG8=".into(), context_b64: String::new() };
+        assert_eq!(
+            serde_json::to_value(&sign).unwrap(),
+            serde_json::json!({ "op": "sign", "name": "gild-root", "message_b64": "aGVsbG8=" })
+        );
+        let parsed: PrimaryRequest = serde_json::from_str(r#"{"op":"sign","name":"gild-root","message_b64":"aGVsbG8="}"#).unwrap();
+        assert_eq!(parsed, sign);
     }
 }

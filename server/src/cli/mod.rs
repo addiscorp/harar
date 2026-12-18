@@ -12,6 +12,7 @@ pub mod plugin;
 pub mod put;
 pub mod run;
 pub mod secret_input;
+pub mod sign;
 pub mod ssh;
 pub mod version;
 
@@ -36,6 +37,7 @@ enum Command {
     Import(run::Import),
     Inject(run::Inject),
     Plugin(plugin::Plugin),
+    Sign(sign::Sign),
     Ssh(ssh::Ssh),
     Get(get::Get),
     /// Where a secret may go.
@@ -82,6 +84,7 @@ pub async fn run() -> anyhow::Result<()> {
         Command::Import(cmd) => run::import(cmd).await,
         Command::Inject(cmd) => run::inject(cmd).await,
         Command::Plugin(cmd) => plugin::run(cmd).await,
+        Command::Sign(cmd) => sign::run(cmd).await,
         Command::Ssh(cmd) => ssh::run(cmd).await,
         Command::Get(cmd) => get::run(cmd).await,
         Command::Hosts(cmd) => hosts::run(cmd).await,

@@ -556,6 +556,9 @@ impl Primary {
             // Where a secret goes is policy here: a role's `send` permission,
             // changed (and approved) like any other.
             PrimaryRequest::AllowHost { key, .. } | PrimaryRequest::RevokeHost { key, .. } => (Some(key), refuse("hosts_are_policy")),
+            // ML-DSA-65 signing keys live in the per-user agent's vault on the device.
+            PrimaryRequest::SignKeygen { name } | PrimaryRequest::SignPubkey { name } | PrimaryRequest::Sign { name, .. } => (Some(name), refuse("agent_only")),
+            PrimaryRequest::SignList => (None, refuse("agent_only")),
             PrimaryRequest::Delete { key } => {
                 if let Err(reason) = self.check(&policy, actor, &Action::Write { path: key.clone() }) {
                     return (Some(key), refuse(reason));
@@ -1202,6 +1205,10 @@ fn op_name(request: &PrimaryRequest) -> &'static str {
         PrimaryRequest::ActorAdd { .. } => "actor_add",
         PrimaryRequest::ActorRemove { .. } => "actor_remove",
         PrimaryRequest::ActorShow { .. } => "actor_show",
+        PrimaryRequest::SignKeygen { .. } => "sign_keygen",
+        PrimaryRequest::SignPubkey { .. } => "sign_pubkey",
+        PrimaryRequest::SignList => "sign_list",
+        PrimaryRequest::Sign { .. } => "sign",
     }
 }
 
