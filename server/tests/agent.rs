@@ -524,3 +524,102 @@ fn an_agent_makes_a_state_folder_harar_edge_left_open_private() {
     assert_eq!(mode_of(state.parent().unwrap()), 0o755, "never a parent");
     stop(agent);
 }
+
+fn decode_hex(text: &str) -> Vec<u8> {
+    let (pairs, remainder) = text.as_bytes().as_chunks::<2>();
+    assert!(remainder.is_empty());
+    pairs
+        .iter()
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).unwrap(), 16).unwrap())
+        .collect()
+}
+
+fn verify_mldsa65(pk_hex: &str, message: &[u8], context: &[u8], sig_hex: &str) -> bool {
+    use ml_dsa::{MlDsa65, Signature, VerifyingKey};
+    let pk_bytes = decode_hex(pk_hex);
+    let pk_arr = pk_bytes.as_slice().try_into().unwrap();
+    let vk = VerifyingKey::<MlDsa65>::decode(&pk_arr);
+    let sig_bytes = decode_hex(sig_hex);
+    let sig_arr = sig_bytes.as_slice().try_into().unwrap();
+    let sig = Signature::<MlDsa65>::decode(&sig_arr).unwrap();
+    vk.verify_with_context(message, context, &sig)
+}
+
+#[test]
+fn mldsa65_signing_end_to_end_via_cli_and_vault_client() {
+    let agent = start_agent();
+    let dir = agent.socket.parent().unwrap();
+
+    // Generate key inside the agent.
+    let made = json(&run(&["sign", "keygen", "gild-root"], &agent.socket, None));
+    assert_eq!(made["name"], "gild-root");
+    assert_eq!(made["algorithm"], "ml-dsa-65");
+    let pk_hex = made["ml_dsa_65"].as_str().unwrap().to_string();
+    assert_eq!(pk_hex.len(), 1952 * 2);
+
+    // Duplicate keygen is refused.
+    let dup = run(&["sign", "keygen", "gild-root"], &agent.socket, None);
+    assert!(!dup.status.success());
+    assert!(String::from_utf8_lossy(&dup.stderr).contains("already_exists"));
+
+    // Export public key in default JSON (gild-trust root-keys.json shape) and raw hex.
+    let pub_json = json(&run(&["sign", "pubkey", "gild-root"], &agent.socket, None));
+    assert_eq!(pub_json, serde_json::json!({ "ml_dsa_65": pk_hex }));
+    let pub_hex_out = run(&["sign", "pubkey", "gild-root", "--format", "hex"], &agent.socket, None);
+    assert!(pub_hex_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&pub_hex_out.stdout).trim(), pk_hex);
+
+    // Raw reserved vault key cannot be read via `harar get`.
+    let leaked = run(&["get", "harar:mldsa65:gild-root"], &agent.socket, None);
+    assert!(!leaked.status.success());
+    assert!(String::from_utf8_lossy(&leaked.stderr).contains("reserved_key"));
+
+    // Sign via stdin, --in <path>, and --hex with FIPS 204 context.
+    let msg = b"gild root trust entry";
+    let ctx = b"gild-trust/v1/entry";
+    let sig_stdin = json(&run(
+        &["sign", "message", "gild-root", "--context", "gild-trust/v1/entry"],
+        &agent.socket,
+        Some("gild root trust entry"),
+    ));
+    assert_eq!(sig_stdin["algorithm"], "ml-dsa-65");
+    let sig_hex = sig_stdin["ml_dsa_65"].as_str().unwrap().to_string();
+    assert_eq!(sig_hex.len(), 3309 * 2);
+    assert!(verify_mldsa65(&pk_hex, msg, ctx, &sig_hex));
+    assert!(!verify_mldsa65(&pk_hex, msg, b"wrong-ctx", &sig_hex));
+
+    let msg_file = dir.join("entry.bin");
+    fs::write(&msg_file, msg).unwrap();
+    let sig_file = json(&run(
+        &["sign", "message", "gild-root", "--context", "gild-trust/v1/entry", "--in", msg_file.to_str().unwrap()],
+        &agent.socket,
+        None,
+    ));
+    assert_eq!(sig_file["ml_dsa_65"], sig_hex);
+
+    let sig_hex_input = json(&run(
+        &["sign", "message", "gild-root", "--context-hex", "67696c642d74727573742f76312f656e747279", "--hex", "67696c6420726f6f7420747275737420656e747279"],
+        &agent.socket,
+        None,
+    ));
+    assert_eq!(sig_hex_input["ml_dsa_65"], sig_hex);
+
+    // Lock and reload from encrypted vault on disk, then verify via VaultClient over Unix socket.
+    json(&run(&["lock"], &agent.socket, None));
+    assert_eq!(json(&run(&["status"], &agent.socket, None))["unlocked"], false);
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let client = harar::VaultClient::from_socket_path(&agent.socket);
+        let pub_after = client.sign_pubkey("gild-root").await.unwrap();
+        assert_eq!(pub_after.ml_dsa_65, pk_hex);
+        let sig_after = client.sign("gild-root", msg, ctx).await.unwrap();
+        assert_eq!(sig_after.ml_dsa_65, sig_hex);
+
+        let agent_key = client.sign_keygen("agent-ava").await.unwrap();
+        assert_eq!(agent_key.algorithm, "ml-dsa-65");
+        let list = client.sign_list().await.unwrap();
+        let names: Vec<&str> = list.iter().map(|k| k.name.as_str()).collect();
+        assert_eq!(names, ["agent-ava", "gild-root"]);
+    });
+}

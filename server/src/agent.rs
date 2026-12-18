@@ -13,8 +13,11 @@
 //!   on macOS it does the same within 15 seconds of the screen locking.
 
 use crate::common::{PeerCred, load_keys, peer_credentials, read_request_bytes, write_encrypted_keys};
-use harar::primary::PrimaryResponse as VaultResponse;
+use crate::mldsa;
 use anyhow::{Context, Result, anyhow};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use harar::primary::{PrimaryResponse as VaultResponse, SignatureReply, SigningKeyInfo};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -24,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
+use zeroize::Zeroize;
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "op", rename_all = "lowercase")]
@@ -43,10 +47,23 @@ pub(crate) enum AgentRequest {
     AllowHost { key: String, host: String },
     #[serde(rename = "revoke_host")]
     RevokeHost { key: String, host: String },
+    #[serde(rename = "sign_keygen")]
+    SignKeygen { name: String },
+    #[serde(rename = "sign_pubkey")]
+    SignPubkey { name: String },
+    #[serde(rename = "sign_list")]
+    SignList,
+    Sign {
+        name: String,
+        message_b64: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        context_b64: String,
+    },
 }
 
-/// The vault keeps for itself, out of reach of get, put, delete and list:
-/// each secret's hosts.
+/// The vault keeps for itself, out of reach of get, put, delete, list, hosts
+/// and send: each secret's hosts (`harar:hosts`) and ML-DSA-65 signing key
+/// seeds (`harar:mldsa65:<name>`).
 const RESERVED_PREFIX: &str = "harar:";
 const HOSTS_KEY: &str = "harar:hosts";
 
@@ -90,6 +107,14 @@ pub(crate) type Approve = Box<dyn Fn() -> Result<()> + Send>;
 struct Unlocked {
     identity: age::x25519::Identity,
     keys: HashMap<String, String>,
+}
+
+impl Drop for Unlocked {
+    fn drop(&mut self) {
+        for value in self.keys.values_mut() {
+            value.zeroize();
+        }
+    }
 }
 
 pub(crate) struct VaultConfig {
@@ -212,7 +237,15 @@ impl Vault {
         let unlocked = self.unlocked.as_mut().expect("admit unlocked the vault");
         let response = match request {
             AgentRequest::Unlock => VaultResponse::ok(),
-            AgentRequest::Get { key } | AgentRequest::Put { key, .. } | AgentRequest::Delete { key } if reserved(&key) => {
+            AgentRequest::Get { key }
+            | AgentRequest::Put { key, .. }
+            | AgentRequest::Delete { key }
+            | AgentRequest::Hosts { key }
+            | AgentRequest::Send { key, .. }
+            | AgentRequest::AllowHost { key, .. }
+            | AgentRequest::RevokeHost { key, .. }
+                if reserved(&key) =>
+            {
                 VaultResponse::error("reserved_key")
             }
             AgentRequest::Get { key } => match unlocked.keys.get(&key) {
@@ -227,13 +260,13 @@ impl Vault {
                 let allowed = harar::model::valid_host(&host)
                     && hosts_of(&unlocked.keys).is_ok_and(|all| all.get(&key).is_some_and(|hosts| hosts.iter().any(|pattern| harar::model::host_matches(pattern, &host))));
                 match unlocked.keys.get(&key) {
-                    _ if !allowed || reserved(&key) => VaultResponse::error("not_allowed"),
+                    _ if !allowed => VaultResponse::error("not_allowed"),
                     Some(value) => VaultResponse { value: Some(value.clone()), ..VaultResponse::ok() },
                     None => VaultResponse::error("not_found"),
                 }
             }
             AgentRequest::AllowHost { key, host } => {
-                if reserved(&key) || !harar::model::valid_secret_path(&key) || !harar::model::valid_host_pattern(&host) {
+                if !harar::model::valid_secret_path(&key) || !harar::model::valid_host_pattern(&host) {
                     return AgentReply::Vault(Box::new(VaultResponse::error("bad_host")));
                 }
                 let mut all = match hosts_of(&unlocked.keys) {
@@ -291,6 +324,100 @@ impl Vault {
                 }
                 self.persist(next)
             }
+            AgentRequest::SignKeygen { name } => {
+                if !mldsa::valid_name(&name) {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("invalid_key_name")));
+                }
+                let vault_key = mldsa::vault_key(&name);
+                if unlocked.keys.contains_key(&vault_key) {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("already_exists")));
+                }
+                let seed = mldsa::generate_seed();
+                let ml_dsa_65 = mldsa::public_key_hex(&seed);
+                let stored = mldsa::encode_stored(&seed);
+                let mut next = unlocked.keys.clone();
+                next.insert(vault_key, (*stored).clone());
+                let persisted = self.persist(next);
+                if !persisted.ok {
+                    return AgentReply::Vault(Box::new(persisted));
+                }
+                VaultResponse {
+                    signing_key: Some(SigningKeyInfo { name, algorithm: mldsa::ALGORITHM.into(), ml_dsa_65 }),
+                    ..VaultResponse::ok()
+                }
+            }
+            AgentRequest::SignPubkey { name } => {
+                if !mldsa::valid_name(&name) {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("invalid_key_name")));
+                }
+                let Some(raw) = unlocked.keys.get(&mldsa::vault_key(&name)) else {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("not_found")));
+                };
+                let seed = match mldsa::decode_stored(raw) {
+                    Ok(seed) => seed,
+                    Err(reason) => return AgentReply::Vault(Box::new(VaultResponse::error(reason))),
+                };
+                VaultResponse {
+                    signing_key: Some(SigningKeyInfo {
+                        name,
+                        algorithm: mldsa::ALGORITHM.into(),
+                        ml_dsa_65: mldsa::public_key_hex(&seed),
+                    }),
+                    ..VaultResponse::ok()
+                }
+            }
+            AgentRequest::SignList => {
+                let mut entries: Vec<(&str, &str)> = unlocked
+                    .keys
+                    .iter()
+                    .filter_map(|(k, v)| Some((k.strip_prefix(mldsa::VAULT_PREFIX)?, v.as_str())))
+                    .collect();
+                entries.sort_by_key(|(name, _)| *name);
+                let mut keys = Vec::with_capacity(entries.len());
+                for (name, raw) in entries {
+                    let seed = match mldsa::decode_stored(raw) {
+                        Ok(seed) => seed,
+                        Err(reason) => return AgentReply::Vault(Box::new(VaultResponse::error(reason))),
+                    };
+                    keys.push(SigningKeyInfo {
+                        name: name.to_string(),
+                        algorithm: mldsa::ALGORITHM.into(),
+                        ml_dsa_65: mldsa::public_key_hex(&seed),
+                    });
+                }
+                VaultResponse { signing_keys: Some(keys), ..VaultResponse::ok() }
+            }
+            AgentRequest::Sign { name, message_b64, context_b64 } => {
+                if !mldsa::valid_name(&name) {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("invalid_key_name")));
+                }
+                let Ok(message) = BASE64.decode(&message_b64) else {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("invalid_message")));
+                };
+                if message.len() > mldsa::MAX_MESSAGE_BYTES {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("message_too_large")));
+                }
+                let Ok(context) = BASE64.decode(&context_b64) else {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("invalid_context")));
+                };
+                if context.len() > mldsa::MAX_CONTEXT_BYTES {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("context_too_long")));
+                }
+                let Some(raw) = unlocked.keys.get(&mldsa::vault_key(&name)) else {
+                    return AgentReply::Vault(Box::new(VaultResponse::error("not_found")));
+                };
+                let seed = match mldsa::decode_stored(raw) {
+                    Ok(seed) => seed,
+                    Err(reason) => return AgentReply::Vault(Box::new(VaultResponse::error(reason))),
+                };
+                match mldsa::sign_deterministic(&seed, &message, &context) {
+                    Ok(ml_dsa_65) => VaultResponse {
+                        signature: Some(SignatureReply { algorithm: mldsa::ALGORITHM.into(), ml_dsa_65 }),
+                        ..VaultResponse::ok()
+                    },
+                    Err(reason) => VaultResponse::error(reason),
+                }
+            }
             AgentRequest::Status | AgentRequest::Lock => unreachable!("answered above"),
         };
         AgentReply::Vault(Box::new(response))
@@ -301,7 +428,10 @@ impl Vault {
         let unlocked = self.unlocked.as_mut().expect("persist runs unlocked");
         match write_encrypted_keys(&self.state_path, &unlocked.identity.to_public(), &next) {
             Ok(()) => {
-                unlocked.keys = next;
+                let mut previous = std::mem::replace(&mut unlocked.keys, next);
+                for value in previous.values_mut() {
+                    value.zeroize();
+                }
                 VaultResponse::ok()
             }
             Err(err) => VaultResponse::error(format!("persist_failed: {err:#}")),
@@ -828,5 +958,144 @@ mod tests {
         assert_eq!(fs::read(&state).unwrap(), b"sealed on tmpfs");
         assert_eq!(mode(&state), 0o600);
         assert!(!old.exists());
+    }
+
+    #[test]
+    fn mldsa65_keygen_custody_signing_and_persistence() {
+        use ml_dsa::{MlDsa65, Signature, VerifyingKey};
+
+        let mut h = harness(true);
+        let t = Duration::ZERO;
+        put(&mut h, 10, "dev/secret", "hello", t);
+
+        let made = reply(&mut h, 10, AgentRequest::SignKeygen { name: "gild-root".into() }, Duration::from_secs(1));
+        assert_eq!(made["ok"], true);
+        let pk_hex = made["signing_key"]["ml_dsa_65"].as_str().unwrap().to_string();
+        assert_eq!(made["signing_key"]["name"], "gild-root");
+        assert_eq!(made["signing_key"]["algorithm"], "ml-dsa-65");
+        assert_eq!(pk_hex.len(), mldsa::PUBLIC_KEY_BYTES * 2);
+
+        // Vault custody invariant: the raw reserved key can never be read, overwritten, deleted, sent, or listed.
+        let raw_key = mldsa::vault_key("gild-root");
+        assert_eq!(reply(&mut h, 10, AgentRequest::Get { key: raw_key.clone() }, Duration::from_secs(2))["error"], "reserved_key");
+        assert_eq!(reply(&mut h, 10, AgentRequest::Put { key: raw_key.clone(), value: "overwrite".into() }, Duration::from_secs(2))["error"], "reserved_key");
+        assert_eq!(reply(&mut h, 10, AgentRequest::Delete { key: raw_key.clone() }, Duration::from_secs(2))["error"], "reserved_key");
+        assert_eq!(reply(&mut h, 10, AgentRequest::Hosts { key: raw_key.clone() }, Duration::from_secs(2))["error"], "reserved_key");
+        assert_eq!(reply(&mut h, 10, AgentRequest::Send { key: raw_key.clone(), host: "api.example.com".into() }, Duration::from_secs(2))["error"], "reserved_key");
+        assert_eq!(reply(&mut h, 10, AgentRequest::AllowHost { key: raw_key.clone(), host: "api.example.com".into() }, Duration::from_secs(2))["error"], "reserved_key");
+        assert_eq!(reply(&mut h, 10, AgentRequest::RevokeHost { key: raw_key, host: "api.example.com".into() }, Duration::from_secs(2))["error"], "reserved_key");
+        assert_eq!(reply(&mut h, 10, AgentRequest::List, Duration::from_secs(2))["keys"], serde_json::json!(["dev/secret"]));
+
+        // Export public key & list signing keys (sorted, never exposing seed).
+        let pubkey = reply(&mut h, 10, AgentRequest::SignPubkey { name: "gild-root".into() }, Duration::from_secs(2));
+        assert_eq!(pubkey["signing_key"]["ml_dsa_65"], pk_hex);
+        assert!(reply(&mut h, 10, AgentRequest::SignKeygen { name: "agent-a".into() }, Duration::from_secs(2))["ok"] == true);
+        let listed = reply(&mut h, 10, AgentRequest::SignList, Duration::from_secs(2));
+        let listed_names: Vec<&str> = listed["signing_keys"].as_array().unwrap().iter().map(|k| k["name"].as_str().unwrap()).collect();
+        assert_eq!(listed_names, ["agent-a", "gild-root"]);
+        assert!(!listed.to_string().contains("seed_b64"), "list reply never includes seed");
+
+        // Sign deterministically with context and verify with VerifyingKey::verify_with_context.
+        let msg = b"canonical gild entry";
+        let ctx = b"gild-trust/v1/entry";
+        let sign_req = AgentRequest::Sign {
+            name: "gild-root".into(),
+            message_b64: BASE64.encode(msg),
+            context_b64: BASE64.encode(ctx),
+        };
+        let sig_reply = reply(&mut h, 10, sign_req.clone(), Duration::from_secs(3));
+        assert_eq!(sig_reply["ok"], true);
+        assert_eq!(sig_reply["signature"]["algorithm"], "ml-dsa-65");
+        let sig_hex = sig_reply["signature"]["ml_dsa_65"].as_str().unwrap().to_string();
+        assert_eq!(sig_hex.len(), mldsa::SIGNATURE_BYTES * 2);
+
+        let pk_arr = mldsa::decode_hex(&pk_hex).unwrap().as_slice().try_into().unwrap();
+        let vk = VerifyingKey::<MlDsa65>::decode(&pk_arr);
+        let sig_arr = mldsa::decode_hex(&sig_hex).unwrap().as_slice().try_into().unwrap();
+        let sig = Signature::<MlDsa65>::decode(&sig_arr).unwrap();
+        assert!(vk.verify_with_context(msg, ctx, &sig));
+        assert!(!vk.verify_with_context(msg, b"wrong-context", &sig));
+        assert!(!vk.verify_with_context(b"tampered", ctx, &sig));
+
+        // Lock and reload from encrypted vault on disk: same public key and deterministic signature.
+        assert_eq!(reply(&mut h, 10, AgentRequest::Lock, Duration::from_secs(4))["ok"], true);
+        assert!(!h.vault.status().unlocked);
+        let pubkey_after = reply(&mut h, 10, AgentRequest::SignPubkey { name: "gild-root".into() }, Duration::from_secs(5));
+        assert_eq!(pubkey_after["signing_key"]["ml_dsa_65"], pk_hex);
+        let sig_after = reply(&mut h, 10, sign_req, Duration::from_secs(5));
+        assert_eq!(sig_after["signature"]["ml_dsa_65"], sig_hex, "reloaded vault produces identical deterministic signature");
+        assert_eq!(h.unlocks.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn mldsa65_rejects_duplicates_invalid_names_missing_keys_and_bad_inputs() {
+        let mut h = harness(true);
+        let t = Duration::ZERO;
+        assert_eq!(reply(&mut h, 10, AgentRequest::SignKeygen { name: "gild-root".into() }, t)["ok"], true);
+        assert_eq!(reply(&mut h, 10, AgentRequest::SignKeygen { name: "gild-root".into() }, t)["error"], "already_exists");
+
+        for bad_name in ["", "a/b", "..", ".hidden", "-bad", "a..b", "bad name", "harar:x"] {
+            assert_eq!(reply(&mut h, 10, AgentRequest::SignKeygen { name: bad_name.into() }, t)["error"], "invalid_key_name", "{bad_name:?}");
+            assert_eq!(reply(&mut h, 10, AgentRequest::SignPubkey { name: bad_name.into() }, t)["error"], "invalid_key_name", "{bad_name:?}");
+            assert_eq!(
+                reply(&mut h, 10, AgentRequest::Sign { name: bad_name.into(), message_b64: String::new(), context_b64: String::new() }, t)["error"],
+                "invalid_key_name",
+                "{bad_name:?}"
+            );
+        }
+
+        assert_eq!(reply(&mut h, 10, AgentRequest::SignPubkey { name: "missing".into() }, t)["error"], "not_found");
+        assert_eq!(
+            reply(&mut h, 10, AgentRequest::Sign { name: "missing".into(), message_b64: BASE64.encode(b"hi"), context_b64: String::new() }, t)["error"],
+            "not_found"
+        );
+        assert_eq!(
+            reply(&mut h, 10, AgentRequest::Sign { name: "gild-root".into(), message_b64: BASE64.encode(b"hi"), context_b64: BASE64.encode([0u8; 256]) }, t)["error"],
+            "context_too_long"
+        );
+        assert_eq!(
+            reply(&mut h, 10, AgentRequest::Sign { name: "gild-root".into(), message_b64: BASE64.encode(vec![0u8; mldsa::MAX_MESSAGE_BYTES + 1]), context_b64: String::new() }, t)["error"],
+            "message_too_large"
+        );
+        assert_eq!(
+            reply(&mut h, 10, AgentRequest::Sign { name: "gild-root".into(), message_b64: "!!!".into(), context_b64: String::new() }, t)["error"],
+            "invalid_message"
+        );
+        assert_eq!(
+            reply(&mut h, 10, AgentRequest::Sign { name: "gild-root".into(), message_b64: String::new(), context_b64: "!!!".into() }, t)["error"],
+            "invalid_context"
+        );
+    }
+
+    #[test]
+    fn mldsa65_enforces_owner_uid_and_session_approval() {
+        let mut h = harness(false);
+        // Another OS user is refused before anything unlocks.
+        for req in [
+            AgentRequest::SignKeygen { name: "gild-root".into() },
+            AgentRequest::SignPubkey { name: "gild-root".into() },
+            AgentRequest::SignList,
+            AgentRequest::Sign { name: "gild-root".into(), message_b64: BASE64.encode(b"hi"), context_b64: String::new() },
+        ] {
+            let r = serde_json::to_value(h.vault.handle(&peer(OWNER + 1), 10, req, h.start)).unwrap();
+            assert_eq!(r["error"], "not_owner");
+        }
+        assert_eq!(h.unlocks.load(Ordering::SeqCst), 0);
+
+        // Session 10 unlocks and generates the key.
+        assert_eq!(reply(&mut h, 10, AgentRequest::SignKeygen { name: "gild-root".into() }, Duration::ZERO)["ok"], true);
+
+        // Unapproved session 20 is declined for keygen, sign, pubkey, and list.
+        for req in [
+            AgentRequest::SignKeygen { name: "other".into() },
+            AgentRequest::Sign { name: "gild-root".into(), message_b64: BASE64.encode(b"hi"), context_b64: String::new() },
+            AgentRequest::SignPubkey { name: "gild-root".into() },
+            AgentRequest::SignList,
+        ] {
+            let r = reply(&mut h, 20, req, Duration::from_secs(1));
+            assert_eq!(r["ok"], false);
+            assert!(r["error"].as_str().unwrap().starts_with("not_approved"));
+        }
+        assert_eq!(h.approvals.load(Ordering::SeqCst), 4);
     }
 }

@@ -6,6 +6,7 @@ mod dotenv;
 mod enclave;
 mod mask;
 mod master_key;
+mod mldsa;
 mod primary;
 mod screen;
 mod ssh;

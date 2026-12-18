@@ -22,9 +22,12 @@ harar = { workspace = true, features = ["edge"] }
 hkdf = "=0.12.4"
 hmac = "0.12"
 libc = "0.2"
+# ML-DSA-65 signing keys kept in the agent's vault (src/mldsa.rs): FIPS 204, RustCrypto.
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc", "zeroize"] }
 # The unseal seal's post-quantum half (src/unseal.rs): FIPS 203, RustCrypto.
 ml-kem = { version = "=0.3.4", features = ["getrandom", "zeroize"] }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa", "std"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sha2 = "0.10"
