@@ -62,6 +62,66 @@ fn gate1_broker_audit_and_primary_fail_closed_invariants() {
 }
 
 #[test]
+fn gate2_pq_crypto_pins_and_no_new_classical_keygen() {
+    let root = repo_root();
+
+    // Canonical PQ KAT fixture exists and matches addis.pq-kat.v1.
+    let kat = fs::read_to_string(root.join("server/tests/fixtures/pq-kat.v1.json")).expect("read pq-kat.v1.json");
+    assert!(kat.contains("\"addis.pq-kat.v1\""));
+    assert!(kat.contains("\"A6TfoW7-EmyE74rQE_yg7Ygv_TzUEZ6bFbH9-AkGQ1c\""));
+    assert!(kat.contains("\"3b7e1a06c64cac9bed0e2a4b5c61b9ca249c518ec6643e4cd8ebfdc6d0c00a8e\""));
+
+    // Exact pins on PQ crates in server/Cargo.toml.
+    let cargo = fs::read_to_string(root.join("server/Cargo.toml")).expect("read server/Cargo.toml");
+    assert!(cargo.contains("ml-dsa = { version = \"="), "ml-dsa must be exact-pinned");
+    assert!(cargo.contains("ml-kem = { version = \"="), "ml-kem must be exact-pinned");
+
+    // Addis Rule #5: block any NEW classical RSA/P-256/Ed25519 keygen outside explicit legacy allowlist.
+    let legacy_allow = [
+        "server/src/unseal.rs",
+        "client/src/lib.rs",
+        "client/src/oidc.rs",
+    ];
+    let forbidden_keygen = [
+        "RsaPrivateKey::new",
+        "p256::ecdsa::SigningKey::random",
+        "p256::SecretKey::random",
+        "ed25519_dalek::SigningKey::generate",
+        "SigningKey::generate(",
+    ];
+
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("server/src"), &mut files);
+    collect_rs_files(&root.join("client/src"), &mut files);
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap_or(&path).to_string_lossy().replace('\\', "/");
+        if rel.ends_with("_tests.rs") || rel.ends_with("/tests.rs") || legacy_allow.contains(&rel.as_str()) {
+            continue;
+        }
+        let text = fs::read_to_string(&path).expect("read source");
+        // Ignore unit test modules at the bottom of production files.
+        let prod = text.split("#[cfg(test)]").next().unwrap_or(&text);
+        for pat in forbidden_keygen {
+            assert!(
+                !prod.contains(pat),
+                "{rel}: Addis Rule #5 forbids new classical keygen ({pat})"
+            );
+        }
+    }
+}
+
+#[test]
+fn gate3_hostile_client_unauth_bounds_and_audit_hardening() {
+    let root = repo_root();
+    let primary = fs::read_to_string(root.join("server/src/primary.rs")).expect("read primary.rs");
+    assert!(primary.contains("\"_unknown\""), "UnauthBrokerLimiter must collapse unknown brokers into bounded _unknown bucket");
+    assert!(primary.contains("MAX_BROKERS"), "UnauthBrokerLimiter must cap tracked broker buckets");
+
+    let audit = fs::read_to_string(root.join("server/src/audit.rs")).expect("read audit.rs");
+    assert!(audit.contains("write_all("), "AuditChain::append must issue a single atomic write_all");
+}
+
+#[test]
 fn gate4a_workflows_block_pull_request_target_and_pr_signer_runners() {
     let wf_dir = repo_root().join(".github/workflows");
     let entries: Vec<_> = fs::read_dir(&wf_dir)
