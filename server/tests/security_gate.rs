@@ -1,0 +1,141 @@
+//! Wave 1 Security Gates for addiscorp/harar (Gate 1 + Gate 4):
+//!   - Broker fail-closed HTTP client (.max_redirects(0), .proxy(None)) & O_NOFOLLOW file loading
+//!   - AuditChain fail-closed Result open + O_NOFOLLOW
+//!   - Primary cross-zone broker enforcement, UnauthBrokerLimiter, and strict HTTP header framing
+//!   - Addis Rule #4 workflow check (no pull_request_target, no PRs on signer runners/groups)
+//!   - Source secret hygiene scan across server/src and client/src
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("server/ lives directly under repo root")
+        .to_path_buf()
+}
+
+fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_rs_files(&path, out);
+        } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(path);
+        }
+    }
+}
+
+#[test]
+fn gate1_broker_audit_and_primary_fail_closed_invariants() {
+    let root = repo_root();
+
+    let broker = fs::read_to_string(root.join("server/src/broker.rs")).expect("read broker.rs");
+    assert!(broker.contains(".max_redirects(0)"), "broker HTTP client must disable redirects");
+    assert!(broker.contains(".proxy(None)"), "broker HTTP client must disable ambient proxy");
+    assert!(broker.contains("O_NOFOLLOW"), "broker must use O_NOFOLLOW when reading key/map files");
+
+    let audit = fs::read_to_string(root.join("server/src/audit.rs")).expect("read audit.rs");
+    assert!(audit.contains("O_NOFOLLOW"), "audit log must open with O_NOFOLLOW");
+    assert!(
+        audit.contains("fn open(") && audit.contains("-> Result<Self>"),
+        "AuditChain::open must fail closed via Result<Self>"
+    );
+
+    let primary = fs::read_to_string(root.join("server/src/primary.rs")).expect("read primary.rs");
+    assert!(primary.contains("UnauthBrokerLimiter"), "primary must bound unauthenticated broker calls");
+    assert!(primary.contains("\"wrong_broker\""), "primary must enforce enrolled broker zone binding");
+    assert!(
+        primary.to_ascii_lowercase().contains("transfer-encoding"),
+        "primary HTTP framing must explicitly reject Transfer-Encoding"
+    );
+    assert!(primary.contains("O_NOFOLLOW"), "primary must open key/audit files with O_NOFOLLOW");
+}
+
+#[test]
+fn gate4a_workflows_block_pull_request_target_and_pr_signer_runners() {
+    let wf_dir = repo_root().join(".github/workflows");
+    let entries: Vec<_> = fs::read_dir(&wf_dir)
+        .expect("read .github/workflows")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")))
+        .collect();
+    assert!(!entries.is_empty(), "expected workflow files");
+
+    for path in entries {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let content = fs::read_to_string(&path).expect("read workflow");
+        let mut has_pr = false;
+        for line in content.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            assert!(
+                !trimmed.starts_with("pull_request_target"),
+                "{name}: pull_request_target is forbidden"
+            );
+            if trimmed == "pull_request:" || trimmed.starts_with("pull_request:") {
+                has_pr = true;
+            }
+        }
+        if has_pr {
+            for forbidden in ["mirab-signer", "simien-signer", "group: ci-release", "group: signer"] {
+                assert!(
+                    !content.contains(forbidden),
+                    "{name}: PR workflow must never target {forbidden} (Addis Rule #4)"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn gate4b_rust_sources_contain_no_leaked_secrets() {
+    let root = repo_root();
+    let mut files = Vec::new();
+    collect_rs_files(&root.join("server/src"), &mut files);
+    collect_rs_files(&root.join("client/src"), &mut files);
+    assert!(!files.is_empty(), "expected Rust source files");
+
+    let pem_header = concat!("-----BEGIN ", "PRIVATE KEY-----");
+    let rsa_pem = concat!("-----BEGIN ", "RSA PRIVATE KEY-----");
+    let openssh_pem = concat!("-----BEGIN ", "OPENSSH PRIVATE KEY-----");
+    let pem_markers = [pem_header, rsa_pem, openssh_pem];
+    let token_prefixes = [("ghp_", 36usize), ("github_pat_", 22), ("sk_live_", 20), ("rk_live_", 20), ("mrun_", 24)];
+
+    for path in files {
+        let rel = path.strip_prefix(&root).unwrap_or(&path);
+        let text = fs::read_to_string(&path).expect("read source");
+        for pat in pem_markers {
+            assert!(
+                !text.contains(pat),
+                "{}: unexpected private key PEM header {pat:?}",
+                rel.display()
+            );
+        }
+        for (prefix, min_suffix) in token_prefixes {
+            let mut rest = text.as_str();
+            while let Some(idx) = rest.find(prefix) {
+                let after = &rest[idx + prefix.len()..];
+                let suffix_len = after
+                    .bytes()
+                    .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                    .count();
+                assert!(
+                    suffix_len < min_suffix,
+                    "{}: unexpected secret-like token starting with {prefix:?}",
+                    rel.display()
+                );
+                rest = after;
+            }
+        }
+    }
+}
