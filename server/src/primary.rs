@@ -185,6 +185,35 @@ struct UnauthBrokerLimiter {
     per_bucket: HashMap<String, u32>,
 }
 
+impl UnauthBrokerLimiter {
+    fn record(&mut self, minute: u64, known_broker: Option<&str>, reason: &'static str) -> Option<&'static str> {
+        if self.minute != minute {
+            self.minute = minute;
+            self.global = 0;
+            self.per_bucket.clear();
+        }
+        let bucket = match known_broker {
+            Some(name) if self.per_bucket.contains_key(name) || self.per_bucket.len() < MAX_BROKERS => name,
+            _ => UNAUTH_UNKNOWN_BUCKET,
+        };
+        let count = self.per_bucket.entry(bucket.to_string()).or_insert(0);
+        *count += 1;
+        let candidate = match *count {
+            n if n <= UNAUTH_BROKER_LINES_PER_MINUTE => reason,
+            n if n == UNAUTH_BROKER_LINES_PER_MINUTE + 1 => "more_unauth_broker_calls_this_minute_not_logged",
+            _ => return None,
+        };
+        self.global += 1;
+        if self.global == UNAUTH_BROKER_GLOBAL_PER_MINUTE + 1 {
+            return Some("more_unauth_broker_calls_this_minute_not_logged");
+        }
+        if self.global > UNAUTH_BROKER_GLOBAL_PER_MINUTE + 1 {
+            return None;
+        }
+        Some(candidate)
+    }
+}
+
 /// What answering a request comes to: a reply, or a new key map to save
 /// (and, once it is saved, what to answer).
 enum Outcome {
@@ -579,31 +608,7 @@ impl Primary {
             .unauth_broker_lines
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if limiter.minute != minute {
-            limiter.minute = minute;
-            limiter.global = 0;
-            limiter.per_bucket.clear();
-        }
-        limiter.global += 1;
-        if limiter.global == UNAUTH_BROKER_GLOBAL_PER_MINUTE + 1 {
-            return Some("more_unauth_broker_calls_this_minute_not_logged");
-        }
-        if limiter.global > UNAUTH_BROKER_GLOBAL_PER_MINUTE + 1 {
-            return None;
-        }
-        let bucket = match known_broker {
-            Some(name) if limiter.per_bucket.contains_key(name) || limiter.per_bucket.len() < MAX_BROKERS => name,
-            _ => UNAUTH_UNKNOWN_BUCKET,
-        };
-        let count = limiter.per_bucket.entry(bucket.to_string()).or_insert(0);
-        *count += 1;
-        match *count {
-            n if n <= UNAUTH_BROKER_LINES_PER_MINUTE => Some(reason),
-            n if n == UNAUTH_BROKER_LINES_PER_MINUTE + 1 => {
-                Some("more_unauth_broker_calls_this_minute_not_logged")
-            }
-            _ => None,
-        }
+        limiter.record(minute, known_broker, reason)
     }
 
     pub(crate) async fn handle(&self, peer: &PeerCred, request: PrimaryRequest) -> PrimaryResponse {

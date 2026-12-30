@@ -1118,26 +1118,43 @@ async fn unauthenticated_broker_floods_and_local_token_txn_audit() {
     assert_eq!(local_entry["by_role"], "gg.addis.role.owner");
 
     // 50 distinct unknown broker names share one fixed `_unknown` bucket and cannot flood audit.log or memory.
-    let fake_seed = crate::mldsa::generate_seed();
+    // Dummy signature avoids expensive ML-DSA-65 signing (unknown_broker & broker_revoked fail pre-verify).
+    let dummy_sig = "00".repeat(crate::mldsa::SIGNATURE_BYTES);
+    let unsigned_req = |zone: String, broker: String| SignedBrokerTokenRequest {
+        payload: harar::primary::BrokerTokenPayload {
+            zone: name(&zone),
+            broker: name(&broker),
+            os_user: "agent-dalia".into(),
+            actor: name("gg.addis.agent.dalia"),
+            ask: TokenAsk {
+                audience: "https://git.addisresearch.com".into(),
+                scopes: vec!["git:push".into()],
+                ttl_seconds: None,
+                act: None,
+                alg: None,
+            },
+            ts: now_epoch_seconds(),
+            nonce: crate::broker::generate_nonce(),
+            txn: Some(crate::broker::generate_txn()),
+        },
+        algorithm: crate::mldsa::ALGORITHM.into(),
+        signature: dummy_sig.clone(),
+    };
+
+    let min_before_bogus = now_epoch_seconds() / 60;
     let lines_before = log_after_local.lines().count();
     for i in 0..50 {
-        let req = signed_broker_request(
-            &fake_seed,
-            &format!("gg.addis.zone.bogus{i}"),
-            &format!("gg.addis.broker.bogus{i}"),
-            "agent-dalia",
-            "gg.addis.agent.dalia",
-            "https://git.addisresearch.com",
-            &["git:push"],
-            now_epoch_seconds(),
-            crate::broker::generate_nonce(),
-            None,
-        );
+        let req = unsigned_req(format!("gg.addis.zone.bogus{i}"), format!("gg.addis.broker.bogus{i}"));
         let (status, resp) = primary.handle_broker_token(req).await;
         assert_eq!((status, resp.error.as_deref()), (401, Some("unknown_broker")));
     }
+    let min_after_bogus = now_epoch_seconds() / 60;
     let lines_after_bogus = fs::read_to_string(dir.path().join("audit.log")).unwrap().lines().count();
-    assert_eq!(lines_after_bogus - lines_before, UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1);
+    if min_before_bogus == min_after_bogus {
+        assert_eq!(lines_after_bogus - lines_before, UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1);
+    } else {
+        assert!(lines_after_bogus - lines_before <= 2 * (UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1));
+    }
     assert_eq!(primary.unauth_broker_lines.lock().unwrap().per_bucket.len(), 1);
 
     // 50 unauthenticated calls naming a revoked broker are also bounded by UNAUTH_BROKER_LINES_PER_MINUTE + 1.
@@ -1145,26 +1162,58 @@ async fn unauthenticated_broker_floods_and_local_token_txn_audit() {
     let imac_pk = crate::mldsa::public_key_hex(&imac_seed);
     assert!(ask(&primary, "sami", PrimaryRequest::BrokerEnroll { machine: "imac".into(), public_key: imac_pk, users: BTreeMap::new() }).await.ok);
     assert!(ask(&primary, "sami", PrimaryRequest::BrokerRevoke { machine: "imac".into() }).await.ok);
+    let min_before_revoked = now_epoch_seconds() / 60;
     let lines_before_revoked = fs::read_to_string(dir.path().join("audit.log")).unwrap().lines().count();
     for _ in 0..50 {
-        let req = signed_broker_request(
-            &fake_seed,
-            "gg.addis.zone.imac",
-            "gg.addis.broker.imac",
-            "agent-dalia",
-            "gg.addis.agent.dalia",
-            "https://git.addisresearch.com",
-            &["git:push"],
-            now_epoch_seconds(),
-            crate::broker::generate_nonce(),
-            None,
-        );
+        let req = unsigned_req("gg.addis.zone.imac".into(), "gg.addis.broker.imac".into());
         let (status, resp) = primary.handle_broker_token(req).await;
         assert_eq!((status, resp.error.as_deref()), (401, Some("broker_revoked")));
     }
+    let min_after_revoked = now_epoch_seconds() / 60;
     let final_log = fs::read_to_string(dir.path().join("audit.log")).unwrap();
-    assert_eq!(final_log.lines().count() - lines_before_revoked, UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1);
+    if min_before_revoked == min_after_revoked {
+        assert_eq!(final_log.lines().count() - lines_before_revoked, UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1);
+    } else {
+        assert!(final_log.lines().count() - lines_before_revoked <= 2 * (UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1));
+    }
     assert!(crate::audit::verify_chain(&final_log).is_ok());
+}
+
+#[test]
+fn unauth_broker_limiter_enforces_exact_per_bucket_and_global_caps_deterministically() {
+    let mut limiter = UnauthBrokerLimiter::default();
+    let minute = 100;
+
+    // 50 unknown-broker calls emit exactly 20 reasons + 1 suppression note, and do not starve other buckets.
+    let unknown_emitted: Vec<_> = (0..50)
+        .filter_map(|_| limiter.record(minute, None, "unknown_broker"))
+        .collect();
+    assert_eq!(unknown_emitted.len(), UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1);
+    assert_eq!(unknown_emitted.last(), Some(&"more_unauth_broker_calls_this_minute_not_logged"));
+    assert_eq!(limiter.per_bucket.len(), 1);
+
+    // Another enrolled broker still gets its full per-bucket allowance (global counts emitted lines only).
+    let imac_emitted: Vec<_> = (0..50)
+        .filter_map(|_| limiter.record(minute, Some("gg.addis.broker.imac"), "broker_revoked"))
+        .collect();
+    assert_eq!(imac_emitted.len(), UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1);
+    assert_eq!(imac_emitted.last(), Some(&"more_unauth_broker_calls_this_minute_not_logged"));
+
+    // Global cap stops emissions across many distinct enrolled brokers at UNAUTH_BROKER_GLOBAL_PER_MINUTE + 1.
+    let mut total_emitted = unknown_emitted.len() + imac_emitted.len();
+    for b in 0..20 {
+        let name = format!("gg.addis.broker.b{b}");
+        for _ in 0..30 {
+            if limiter.record(minute, Some(&name), "invalid_signature").is_some() {
+                total_emitted += 1;
+            }
+        }
+    }
+    assert_eq!(total_emitted, UNAUTH_BROKER_GLOBAL_PER_MINUTE as usize + 1);
+
+    // Next minute resets cleanly.
+    assert_eq!(limiter.record(minute + 1, None, "unknown_broker"), Some("unknown_broker"));
+    assert_eq!(limiter.per_bucket.len(), 1);
 }
 
 #[tokio::test]

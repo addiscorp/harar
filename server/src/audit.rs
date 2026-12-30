@@ -151,6 +151,12 @@ impl AuditChain {
         };
         let raw: serde_json::Value = serde_json::from_str(last)
             .with_context(|| format!("parse tail of audit log {}", path.display()))?;
+        if !raw.is_object() {
+            return Err(anyhow!(
+                "audit log {} tail is not a JSON object",
+                path.display()
+            ));
+        }
         if raw.get("hash").is_some() || raw.get("seq").is_some() {
             let entry: AuditEntry = serde_json::from_value(raw)
                 .with_context(|| format!("decode tail entry of audit log {}", path.display()))?;
