@@ -2,5 +2,5 @@
 
 module Harar
   # harar's release version (scripts/version.sh); scripts/check-clients.sh holds it there.
-  VERSION = "0.5.0"
+  VERSION = "0.6.0"
 end
