@@ -569,4 +569,76 @@ mod tests {
             })
         );
     }
+
+    #[tokio::test]
+    async fn broker_and_zone_decide_methods_send_expected_primary_requests() {
+        let (_dir, socket, mut requests) = harar(|r| match r["op"].as_str() {
+            Some("broker_enroll") => serde_json::json!({
+                "ok": true,
+                "broker": {
+                    "machine": "imac",
+                    "zone": "com.addisresearch.zone.imac",
+                    "broker": "com.addisresearch.broker.imac",
+                    "algorithm": "ml-dsa-65",
+                    "public_key": "aa",
+                    "fingerprint": "ABCD-1234",
+                    "enrolled_at": 1_800_000_000u64,
+                    "enrolled_by": "com.addisresearch.human.sami",
+                    "revoked": false
+                }
+            })
+            .to_string(),
+            Some("broker_list") => r#"{"ok":true,"brokers":[]}"#.into(),
+            Some("broker_revoke") => r#"{"ok":true}"#.into(),
+            Some("decide") => r#"{"ok":true,"decision":"allow by com.addisresearch.role.git"}"#.into(),
+            _ => r#"{"ok":false,"error":"bad_request"}"#.into(),
+        })
+        .await;
+        let v = VaultClient::from_socket_path(&socket);
+
+        let enrolled = v
+            .broker_enroll("imac", "aa", std::collections::BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(enrolled.broker.unwrap().machine, "imac");
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            serde_json::json!({ "op": "broker_enroll", "machine": "imac", "public_key": "aa" })
+        );
+
+        assert!(v.broker_list().await.unwrap().is_empty());
+        assert_eq!(requests.recv().await.unwrap(), serde_json::json!({ "op": "broker_list" }));
+
+        v.broker_revoke("imac").await.unwrap();
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            serde_json::json!({ "op": "broker_revoke", "machine": "imac" })
+        );
+
+        let decision = v
+            .decide_in_zone(
+                Some("com.addisresearch.agent.dalia".parse().unwrap()),
+                Some("com.addisresearch.zone.imac".parse().unwrap()),
+                model::Action::Token {
+                    audience: "https://git.addisresearch.com".into(),
+                    scopes: vec!["git:push".into()],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(decision, "allow by com.addisresearch.role.git");
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            serde_json::json!({
+                "op": "decide",
+                "actor": "com.addisresearch.agent.dalia",
+                "zone": "com.addisresearch.zone.imac",
+                "action": {
+                    "verb": "token",
+                    "audience": "https://git.addisresearch.com",
+                    "scopes": ["git:push"]
+                }
+            })
+        );
+    }
 }

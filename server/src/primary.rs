@@ -165,21 +165,31 @@ pub(crate) struct Primary {
     unknown_lines: std::sync::Mutex<HashMap<u32, (u64, u32)>>,
     /// Replay nonce cache for verified remote machine broker requests.
     replay_cache: ReplayCache,
-    /// Audit lines for unauthenticated remote broker calls, per broker label
-    /// and minute, so a tailnet flood can't fill the audit log.
-    unauth_broker_lines: std::sync::Mutex<HashMap<String, (u64, u32)>>,
+    /// Bounded audit rate limiter for unauthenticated remote broker calls.
+    unauth_broker_lines: std::sync::Mutex<UnauthBrokerLimiter>,
 }
 
 /// Audit lines kept per unknown uid per minute; past this, one line says the
 /// rest were left out.
 const UNKNOWN_LINES_PER_MINUTE: u32 = 5;
-/// Audit lines kept per unauthenticated remote broker name per minute.
+/// Audit lines kept per unauthenticated broker bucket per minute.
 const UNAUTH_BROKER_LINES_PER_MINUTE: u32 = 20;
+/// Global audit lines kept for all unauthenticated remote broker calls per minute.
+const UNAUTH_BROKER_GLOBAL_PER_MINUTE: u32 = 100;
+const UNAUTH_UNKNOWN_BUCKET: &str = "_unknown";
+
+#[derive(Default)]
+struct UnauthBrokerLimiter {
+    minute: u64,
+    global: u32,
+    per_bucket: HashMap<String, u32>,
+}
 
 /// What answering a request comes to: a reply, or a new key map to save
 /// (and, once it is saved, what to answer).
 enum Outcome {
     Reply(Box<PrimaryResponse>),
+    ReplyWithRole(Box<PrimaryResponse>, Name),
     Commit(HashMap<String, String>),
     CommitWith(HashMap<String, String>, Box<PrimaryResponse>),
 }
@@ -342,7 +352,21 @@ fn describe(request: &ApprovalRequest, waiting: &Waiting) -> String {
         Waiting::RecoveryCodes { human } => format!("replace the recovery codes of {human} (the old ones stop working)"),
         Waiting::RemoveDevice { id, human } => format!("revoke the approver device {id} of {human}"),
         Waiting::BrokerEnroll { broker } => {
-            format!("enroll remote machine broker {} ({}) with ML-DSA-65 key {}", broker.zone, broker.broker, broker.fingerprint)
+            if broker.users.is_empty() {
+                format!(
+                    "enroll remote machine broker {} ({}) with ML-DSA-65 key {}",
+                    broker.zone, broker.broker, broker.fingerprint
+                )
+            } else {
+                let mapped: Vec<String> = broker.users.iter().map(|(u, a)| format!("{u}={a}")).collect();
+                format!(
+                    "enroll remote machine broker {} ({}) with ML-DSA-65 key {} (users: {})",
+                    broker.zone,
+                    broker.broker,
+                    broker.fingerprint,
+                    mapped.join(", ")
+                )
+            }
         }
     };
     let zone = request.zone.as_ref().map(Name::to_string).unwrap_or_default();
@@ -480,13 +504,23 @@ impl Primary {
         }
     }
 
-    fn audit(&self, peer: &PeerCred, actor: Option<&Name>, op: &str, subject: Option<&str>, result: &str) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn audit(
+        &self,
+        peer: &PeerCred,
+        actor: Option<&Name>,
+        op: &str,
+        subject: Option<&str>,
+        txn: Option<&str>,
+        by_role: Option<&Name>,
+        result: &str,
+    ) -> Result<()> {
         self.audit_chain
             .append(
                 &self.audit_log,
                 AuditRecord {
                     at: now_epoch_seconds(),
-                    txn: None,
+                    txn: txn.map(str::to_string),
                     uid: Some(peer.uid),
                     pid: Some(peer.pid),
                     os_user: peer.username.clone(),
@@ -495,7 +529,7 @@ impl Primary {
                     via: Some(self.broker.to_string()),
                     op: op.to_string(),
                     subject: subject.map(str::to_string),
-                    by_role: None,
+                    by_role: by_role.map(Name::to_string),
                     result: result.to_string(),
                 },
             )
@@ -535,14 +569,33 @@ impl Primary {
             .map(drop)
     }
 
-    fn unauth_broker_line(&self, key: &str, reason: &'static str) -> Option<&'static str> {
+    /// Bounded rate limiter for unauthenticated remote broker refusals.
+    /// Unknown/invalid broker names always share the fixed `"_unknown"` bucket,
+    /// known enrolled brokers get bounded buckets (<= MAX_BROKERS), and a
+    /// global per-minute cap prevents disk fill across all buckets.
+    fn unauth_broker_line(&self, known_broker: Option<&str>, reason: &'static str) -> Option<&'static str> {
         let minute = now_epoch_seconds() / 60;
-        let mut lines = self
+        let mut limiter = self
             .unauth_broker_lines
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        lines.retain(|_, (at, _)| *at == minute);
-        let (_, count) = lines.entry(key.to_string()).or_insert((minute, 0));
+        if limiter.minute != minute {
+            limiter.minute = minute;
+            limiter.global = 0;
+            limiter.per_bucket.clear();
+        }
+        limiter.global += 1;
+        if limiter.global == UNAUTH_BROKER_GLOBAL_PER_MINUTE + 1 {
+            return Some("more_unauth_broker_calls_this_minute_not_logged");
+        }
+        if limiter.global > UNAUTH_BROKER_GLOBAL_PER_MINUTE + 1 {
+            return None;
+        }
+        let bucket = match known_broker {
+            Some(name) if limiter.per_bucket.contains_key(name) || limiter.per_bucket.len() < MAX_BROKERS => name,
+            _ => UNAUTH_UNKNOWN_BUCKET,
+        };
+        let count = limiter.per_bucket.entry(bucket.to_string()).or_insert(0);
         *count += 1;
         match *count {
             n if n <= UNAUTH_BROKER_LINES_PER_MINUTE => Some(reason),
@@ -560,7 +613,7 @@ impl Primary {
             Ok(caller) => caller,
             Err(reason) => {
                 if let Some(result) = self.unknown_line(peer.uid, reason)
-                    && let Err(err) = self.audit(peer, None, op, None, result)
+                    && let Err(err) = self.audit(peer, None, op, None, None, None, result)
                 {
                     eprintln!("harar: {err:#}");
                 }
@@ -568,24 +621,32 @@ impl Primary {
             }
         };
         let (subject, outcome) = self.answer(&keys, policy, users, &actor, request);
-        let committed = !matches!(outcome, Outcome::Reply(_));
-        let response = match outcome {
-            Outcome::Reply(response) => *response,
+        let committed = !matches!(outcome, Outcome::Reply(_) | Outcome::ReplyWithRole(_, _));
+        let (response, by_role) = match outcome {
+            Outcome::Reply(response) => (*response, None),
+            Outcome::ReplyWithRole(response, role) => (*response, Some(role)),
             // A change is written to the audit log before it is made, and
             // not made if it can't be.
-            Outcome::Commit(next) | Outcome::CommitWith(next, _) if self.audit(peer, Some(&actor), op, subject.as_deref(), "pending").is_err() => {
+            Outcome::Commit(next) | Outcome::CommitWith(next, _)
+                if self.audit(peer, Some(&actor), op, subject.as_deref(), None, None, "pending").is_err() =>
+            {
                 drop(next);
                 eprintln!("harar: the audit log can't be written; refusing the change");
                 return PrimaryResponse::error("audit_failed");
             }
-            Outcome::Commit(next) => self.commit(&mut keys, next).await,
+            Outcome::Commit(next) => (self.commit(&mut keys, next).await, None),
             Outcome::CommitWith(next, answer) => {
                 let saved = self.commit(&mut keys, next).await;
-                if saved.ok { *answer } else { saved }
+                (if saved.ok { *answer } else { saved }, None)
             }
         };
+        let txn = response
+            .claims
+            .as_ref()
+            .and_then(|c| c.extra.get("txn"))
+            .and_then(|v| v.as_str());
         let result = if response.ok { "ok" } else { response.error.as_deref().unwrap_or("error") };
-        if let Err(err) = self.audit(peer, Some(&actor), op, subject.as_deref(), result) {
+        if let Err(err) = self.audit(peer, Some(&actor), op, subject.as_deref(), txn, by_role.as_ref(), result) {
             eprintln!("harar: {err:#}");
             // A change is already made (and logged as pending); nothing else
             // is handed out unrecorded: no secret, no token, no policy.
@@ -681,9 +742,10 @@ impl Primary {
                     return (subject, refuse("act_not_supported"));
                 }
                 let action = Action::Token { audience: ask.audience.clone(), scopes: ask.scopes.clone() };
-                if let Err(reason) = self.check(&policy, actor, &action) {
-                    return (subject, refuse(reason));
-                }
+                let by_role = match self.check(&policy, actor, &action) {
+                    Ok(by_role) => by_role,
+                    Err(reason) => return (subject, refuse(reason)),
+                };
                 let txn = generate_txn();
                 let mut extra = BTreeMap::new();
                 extra.insert("org".into(), serde_json::Value::String(self.org.to_string()));
@@ -702,7 +764,7 @@ impl Primary {
                     Ok((token, claims)) => PrimaryResponse { token: Some(token), claims: Some(claims), ..PrimaryResponse::ok() },
                     Err(err) => PrimaryResponse::error(format!("token_refused: {err}")),
                 };
-                (subject, reply(response))
+                (subject, Outcome::ReplyWithRole(Box::new(response), by_role))
             }
             PrimaryRequest::PolicyShow => {
                 if let Err(reason) = self.check(&policy, actor, &Action::Approve { class: "policy.show".into() }) {
@@ -759,6 +821,9 @@ impl Primary {
                     };
                 }
                 store_policy(&mut next, &next_policy, &next_users);
+                if let PolicyChange::RevokeZone { name } = &change {
+                    sync_revoked_zone_to_brokers(&mut next, name);
+                }
                 (subject, Outcome::Commit(next))
             }
             PrimaryRequest::Approvals => {
@@ -1059,6 +1124,9 @@ impl Primary {
         if let Some(existing) = brokers.iter().find(|b| b.machine == machine) {
             return Err(if existing.revoked { "broker_revoked" } else { "already_enrolled" });
         }
+        if brokers.iter().any(|b| b.public_key == normalized_pk) {
+            return Err("key_enrolled");
+        }
         if let Some(existing_zone) = policy.zone(&zone) {
             if existing_zone.revoked {
                 return Err("zone_revoked");
@@ -1255,7 +1323,12 @@ impl Primary {
                 let asker = stored.request.act_for.clone().unwrap_or(stored.request.actor.clone());
                 match stored.waiting {
                     Waiting::Policy { change } => match self.proposed(keys, policy, users, &asker, &change) {
-                        Ok((next_policy, next_users, _)) => store_policy(&mut next, &next_policy, &next_users),
+                        Ok((next_policy, next_users, _)) => {
+                            store_policy(&mut next, &next_policy, &next_users);
+                            if let PolicyChange::RevokeZone { name } = &change {
+                                sync_revoked_zone_to_brokers(&mut next, name);
+                            }
+                        }
                         // Approved, but no longer possible: it is used up, and says why.
                         Err(reason) => {
                             store_waiting(&mut next, &all);
@@ -1444,7 +1517,7 @@ impl Primary {
         let txn = match &payload.txn {
             Some(t) if valid_txn(t) => t.clone(),
             Some(_) => {
-                if let Some(reason) = self.unauth_broker_line(&broker_str, "bad_txn") {
+                if let Some(reason) = self.unauth_broker_line(None, "bad_txn") {
                     let _ = self.audit_broker(None, None, None, &zone_str, Some(&broker_str), subject.as_deref(), None, reason);
                 }
                 return (400, PrimaryResponse::error("bad_txn"));
@@ -1455,12 +1528,14 @@ impl Primary {
         // 1. Validate structural fields before touching any state.
         let invalid = if req.algorithm != mldsa::ALGORITHM {
             Some("unsupported_algorithm")
-        } else if payload.zone.org() != &self.org || payload.broker.org() != &self.org {
+        } else if payload.zone.org() != &self.org || payload.broker.org() != &self.org || payload.actor.org() != &self.org {
             Some("foreign_org")
         } else if payload.zone.kind() != Kind::Zone {
             Some("bad_zone")
         } else if payload.broker.kind() != Kind::Broker {
             Some("bad_broker")
+        } else if !payload.actor.kind().is_actor() || payload.actor.kind() == Kind::User {
+            Some("bad_actor")
         } else if !valid_os_user(&payload.os_user) {
             Some("bad_os_user")
         } else if !valid_nonce(&payload.nonce) {
@@ -1480,7 +1555,7 @@ impl Primary {
             None
         };
         if let Some(reason) = invalid {
-            if let Some(logged) = self.unauth_broker_line(&broker_str, reason) {
+            if let Some(logged) = self.unauth_broker_line(None, reason) {
                 let _ = self.audit_broker(
                     Some(&txn),
                     valid_os_user(&payload.os_user).then_some(payload.os_user.as_str()),
@@ -1503,7 +1578,7 @@ impl Primary {
                 .find(|b| b.broker == payload.broker)
         };
         let Some(enrolled) = enrolled else {
-            if let Some(logged) = self.unauth_broker_line(&broker_str, "unknown_broker") {
+            if let Some(logged) = self.unauth_broker_line(None, "unknown_broker") {
                 let _ = self.audit_broker(
                     Some(&txn),
                     Some(&payload.os_user),
@@ -1518,23 +1593,25 @@ impl Primary {
             return (401, PrimaryResponse::error("unknown_broker"));
         };
         if enrolled.revoked {
-            let _ = self.audit_broker(
-                Some(&txn),
-                Some(&payload.os_user),
-                Some(&payload.actor),
-                &zone_str,
-                Some(&broker_str),
-                subject.as_deref(),
-                None,
-                "broker_revoked",
-            );
+            if let Some(logged) = self.unauth_broker_line(Some(&broker_str), "broker_revoked") {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    logged,
+                );
+            }
             return (401, PrimaryResponse::error("broker_revoked"));
         }
 
         // 3. Enforce ±30s timestamp skew.
         let now = now_epoch_seconds();
         if now.abs_diff(payload.ts) > MAX_BROKER_TIMESTAMP_SKEW_SECONDS {
-            if let Some(logged) = self.unauth_broker_line(&broker_str, "timestamp_skew") {
+            if let Some(logged) = self.unauth_broker_line(Some(&broker_str), "timestamp_skew") {
                 let _ = self.audit_broker(
                     Some(&txn),
                     Some(&payload.os_user),
@@ -1552,7 +1629,7 @@ impl Primary {
         // 4. Verify post-quantum ML-DSA-65 signature BEFORE touching replay cache.
         let canonical = payload.canonical_bytes();
         if !mldsa::verify_signature(&enrolled.public_key, &canonical, BROKER_TOKEN_CONTEXT, &req.signature) {
-            if let Some(logged) = self.unauth_broker_line(&broker_str, "invalid_signature") {
+            if let Some(logged) = self.unauth_broker_line(Some(&broker_str), "invalid_signature") {
                 let _ = self.audit_broker(
                     Some(&txn),
                     Some(&payload.os_user),
@@ -1583,7 +1660,21 @@ impl Primary {
             return (status, PrimaryResponse::error(reason));
         }
 
-        // 6. Enforce optional primary-side OS user → actor allowlist.
+        // 6. Enforce exact zone ownership (prevents cross-zone bypass on brokerless zones)
+        //    and optional primary-side OS user → actor allowlist.
+        if payload.zone != enrolled.zone {
+            let _ = self.audit_broker(
+                Some(&txn),
+                Some(&payload.os_user),
+                Some(&payload.actor),
+                &zone_str,
+                Some(&broker_str),
+                subject.as_deref(),
+                None,
+                "wrong_broker",
+            );
+            return (403, PrimaryResponse::error("wrong_broker"));
+        }
         if !enrolled.users.is_empty() && enrolled.users.get(&payload.os_user) != Some(&payload.actor) {
             let _ = self.audit_broker(
                 Some(&txn),
@@ -1598,7 +1689,8 @@ impl Primary {
             return (403, PrimaryResponse::error("unmapped_os_user"));
         }
 
-        // 7. Re-check revocation and evaluate `Policy::decide` natively under lock.
+        // 7. Re-check revocation, verify the policy zone explicitly names this
+        //    broker (never a brokerless zone), and evaluate `Policy::decide` under lock.
         let action = Action::Token {
             audience: payload.ask.audience.clone(),
             scopes: payload.ask.scopes.clone(),
@@ -1634,6 +1726,19 @@ impl Primary {
                 );
                 return (500, PrimaryResponse::error("policy_unreadable"));
             };
+            if policy.zone(&payload.zone).and_then(|z| z.broker.as_ref()) != Some(&enrolled.broker) {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    "wrong_broker",
+                );
+                return (403, PrimaryResponse::error("wrong_broker"));
+            }
             policy.decide(
                 &Request {
                     actor: &payload.actor,
@@ -1734,6 +1839,9 @@ fn apply_broker_enroll(
     if let Some(existing) = brokers.iter().find(|b| b.machine == enrolled.machine) {
         return Err(if existing.revoked { "broker_revoked" } else { "already_enrolled" });
     }
+    if brokers.iter().any(|b| b.public_key == enrolled.public_key) {
+        return Err("key_enrolled");
+    }
     match policy.zone(&enrolled.zone) {
         Some(existing_zone) => {
             if existing_zone.revoked {
@@ -1763,6 +1871,22 @@ fn apply_broker_enroll(
     }
     brokers.push(enrolled);
     Ok(())
+}
+
+/// Keeps `harar:brokers` in sync when a machine zone is revoked via
+/// `PolicyChange::RevokeZone`.
+fn sync_revoked_zone_to_brokers(keys: &mut HashMap<String, String>, zone: &Name) {
+    let mut brokers = load_brokers(keys);
+    let mut changed = false;
+    for broker in &mut brokers {
+        if broker.zone == *zone && !broker.revoked {
+            broker.revoked = true;
+            changed = true;
+        }
+    }
+    if changed {
+        store_brokers(keys, &brokers);
+    }
 }
 
 fn op_name(request: &PrimaryRequest) -> &'static str {
@@ -1884,7 +2008,7 @@ async fn open(config: &Serve) -> Result<Primary> {
         oidc::es256_key_from_bytes(bytes).map_err(|err| anyhow!("{err}"))
     })?;
     check_audit_log(&config.audit_log)?;
-    let audit_chain = AuditChain::open(&config.audit_log);
+    let audit_chain = AuditChain::open(&config.audit_log)?;
     let primary = Primary {
         org: org.clone(),
         zone: zone.clone(),
@@ -2221,31 +2345,44 @@ async fn read_http_with_body(
             break from + pos + 4;
         }
     };
-    let head_bytes = &buf[..head_end];
-    let head_text = std::str::from_utf8(head_bytes).map_err(|_| HttpReadError::BadRequest)?;
-    let request = parse_http_request(head_bytes).map_err(|_| HttpReadError::BadRequest)?;
+    let header_block = &buf[..head_end - 4];
+    let head_text = std::str::from_utf8(header_block).map_err(|_| HttpReadError::BadRequest)?;
+    let mut lines = head_text.split("\r\n");
+    let request_line = lines.next().ok_or(HttpReadError::BadRequest)?;
+    if request_line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return Err(HttpReadError::BadRequest);
+    }
+    let mut req_parts = request_line.split(' ');
+    let method = req_parts.next().filter(|s| !s.is_empty()).ok_or(HttpReadError::BadRequest)?;
+    let path = req_parts.next().filter(|s| !s.is_empty()).ok_or(HttpReadError::BadRequest)?;
+    let version = req_parts.next().ok_or(HttpReadError::BadRequest)?;
+    if req_parts.next().is_some() || !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
+        return Err(HttpReadError::BadRequest);
+    }
+    let request = HttpRequest { method: method.to_string(), path: path.to_string() };
 
     let mut content_length: Option<usize> = None;
-    for line in head_text.lines().skip(1) {
-        if line.is_empty() {
-            break;
+    for line in lines {
+        if line.is_empty() || line.bytes().any(|b| b == b'\r' || b == b'\n') {
+            return Err(HttpReadError::BadRequest);
         }
-        let Some((name, value)) = line.split_once(':') else {
+        let Some((name, raw_value)) = line.split_once(':') else {
             return Err(HttpReadError::BadRequest);
         };
-        let name_lower = name.trim().to_ascii_lowercase();
-        let value = value.trim();
-        if name_lower == "transfer-encoding" {
+        if name.is_empty() || !name.bytes().all(is_http_tchar) {
+            return Err(HttpReadError::BadRequest);
+        }
+        let value = raw_value.trim_matches(|c| c == ' ' || c == '\t');
+        if name.eq_ignore_ascii_case("transfer-encoding") {
             // Refuse chunked/ambiguous framing; broker clients always send exact Content-Length.
             return Err(HttpReadError::BadRequest);
         }
-        if name_lower == "content-length" {
-            let parsed: usize = value.parse().map_err(|_| HttpReadError::BadRequest)?;
-            if let Some(prev) = content_length
-                && prev != parsed
-            {
+        if name.eq_ignore_ascii_case("content-length") {
+            // Reject duplicate Content-Length headers outright and require strict 1*DIGIT (RFC 9110).
+            if content_length.is_some() || value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
                 return Err(HttpReadError::BadRequest);
             }
+            let parsed: usize = value.parse().map_err(|_| HttpReadError::BadRequest)?;
             content_length = Some(parsed);
         }
     }
@@ -2271,6 +2408,15 @@ async fn read_http_with_body(
         }
     }
     Ok((request, body))
+}
+
+/// RFC 9110 §5.6.2 token character (`tchar`) for HTTP header field names.
+fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+        )
 }
 
 fn public_reply(primary: &Primary, request: &HttpRequest) -> Option<(u16, serde_json::Value)> {

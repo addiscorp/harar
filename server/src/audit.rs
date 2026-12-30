@@ -4,11 +4,11 @@
 //! `hash = sha256("harar.audit.v1\0" || prev_hash || canonical_fields)`.
 //! Modifying, deleting, or reordering any entry breaks the hash chain.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::OpenOptions;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -126,30 +126,55 @@ impl Default for AuditChain {
 
 impl AuditChain {
     /// Resumes the chain from the tail of an existing audit log, or starts at
-    /// `(0, GENESIS_HASH)` for a fresh/empty log. Pre-0.6.0 unchained audit
-    /// logs resume cleanly by anchoring `prev_hash` to `sha256(last_line)`.
-    pub(crate) fn open(path: &Path) -> Self {
-        let Ok(contents) = fs::read_to_string(path) else {
-            return Self::default();
+    /// `(0, GENESIS_HASH)` for a fresh/empty log. Fail-closed on symlink,
+    /// unreadable file, malformed JSON, or corrupted tail hash; pre-0.6.0
+    /// legacy JSON lines without `hash`/`seq` anchor seamlessly onto
+    /// `sha256(last_line)`.
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let mut file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(file) => file,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("open audit log {}", path.display()));
+            }
         };
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)
+            .with_context(|| format!("read audit log {}", path.display()))?;
         let non_empty: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
         let Some(&last) = non_empty.last() else {
-            return Self::default();
+            return Ok(Self::default());
         };
-        if let Ok(entry) = serde_json::from_str::<AuditEntry>(last) {
-            return Self {
+        let raw: serde_json::Value = serde_json::from_str(last)
+            .with_context(|| format!("parse tail of audit log {}", path.display()))?;
+        if raw.get("hash").is_some() || raw.get("seq").is_some() {
+            let entry: AuditEntry = serde_json::from_value(raw)
+                .with_context(|| format!("decode tail entry of audit log {}", path.display()))?;
+            if entry.hash != entry.compute_hash() {
+                return Err(anyhow!(
+                    "audit log {} tail entry (seq {}) failed hash verification",
+                    path.display(),
+                    entry.seq
+                ));
+            }
+            return Ok(Self {
                 head: Mutex::new((entry.seq, entry.hash)),
-            };
+            });
         }
-        // Pre-0.6.0 legacy audit line: anchor seamlessly onto its SHA-256.
+        // Pre-0.6.0 legacy JSON audit line: anchor seamlessly onto its SHA-256.
         let anchor = crate::mldsa::encode_hex(&Sha256::digest(last.as_bytes()));
-        Self {
+        Ok(Self {
             head: Mutex::new((non_empty.len() as u64, anchor)),
-        }
+        })
     }
 
-    /// Appends one hash-chained entry to `path`. Only advances the chain head
-    /// after the write succeeds so a failed audit write never leaves a gap.
+    /// Appends one hash-chained entry to `path` in a single atomic `write_all`.
+    /// Only advances the chain head after the write succeeds so a failed audit
+    /// write never leaves a gap.
     pub(crate) fn append(&self, path: &Path, record: AuditRecord) -> Result<AuditEntry> {
         let mut head = self.head.lock().unwrap_or_else(|p| p.into_inner());
         let seq = head.0 + 1;
@@ -172,14 +197,15 @@ impl AuditChain {
             hash: String::new(),
         };
         entry.hash = entry.compute_hash();
-        let line = serde_json::to_string(&entry).expect("AuditEntry serializes");
+        let mut line = serde_json::to_vec(&entry).expect("AuditEntry serializes");
+        line.push(b'\n');
         OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
             .open(path)
-            .and_then(|mut file| writeln!(file, "{line}"))
+            .and_then(|mut file| file.write_all(&line))
             .with_context(|| format!("audit {}", path.display()))?;
         head.0 = seq;
         head.1 = entry.hash.clone();
@@ -258,18 +284,39 @@ mod tests {
             .unwrap();
         chain.append(&path, sample("broker_token", "ok")).unwrap();
 
-        let text = fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(verify_chain(&text).unwrap(), 3);
 
         // Resuming from disk continues seamlessly.
-        let resumed = AuditChain::open(&path);
+        let resumed = AuditChain::open(&path).unwrap();
         resumed.append(&path, sample("broker_token", "ok")).unwrap();
-        let text = fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(verify_chain(&text).unwrap(), 4);
 
-        // Tampering with any field breaks the chain.
+        // Tampering with any field breaks the chain, and AuditChain::open rejects a tampered tail.
         let tampered = text.replacen("\"no_binding\"", "\"ok\"", 1);
         assert!(verify_chain(&tampered).is_err());
+        let bad_tail_path = dir.path().join("tampered.log");
+        let bad_tail = text.replacen(
+            &format!("\"hash\":\"{}\"", resumed.head.lock().unwrap().1),
+            "\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\"",
+            1,
+        );
+        std::fs::write(&bad_tail_path, bad_tail).unwrap();
+        assert!(AuditChain::open(&bad_tail_path).is_err());
+
+        // Legacy pre-0.6.0 unchained JSON line resumes cleanly.
+        let legacy_path = dir.path().join("legacy.log");
+        std::fs::write(
+            &legacy_path,
+            "{\"at\":1800000000,\"op\":\"list\",\"result\":\"ok\"}\n",
+        )
+        .unwrap();
+        let legacy = AuditChain::open(&legacy_path).unwrap();
+        let next = legacy
+            .append(&legacy_path, sample("broker_token", "ok"))
+            .unwrap();
+        assert_eq!(next.seq, 2);
 
         // Deleting a middle line breaks the chain.
         let lines: Vec<&str> = text.lines().collect();
@@ -292,7 +339,7 @@ mod tests {
                 .is_err()
         );
         chain.append(&path, sample("broker_token", "ok")).unwrap();
-        let text = fs::read_to_string(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(verify_chain(&text).unwrap(), 2);
     }
 }

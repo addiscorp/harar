@@ -37,7 +37,7 @@ async fn with_identity(dir: &Path, identity: &age::x25519::Identity) -> Primary 
         storage: Storage::File { path, recipient: identity.to_public() },
         issuer: oidc::Issuer::new("https://account.addis.gg", oidc::generate_es256_key(), harar::generate_signing_key()),
         audit_log: dir.join("audit.log"),
-        audit_chain: AuditChain::open(&dir.join("audit.log")),
+        audit_chain: AuditChain::open(&dir.join("audit.log")).unwrap(),
         // Every user exists here except the ghosts.
         user_exists: |user| !user.starts_with("ghost"),
         unknown_lines: Default::default(),
@@ -945,4 +945,256 @@ async fn broker_rejects_tamper_wrong_context_skew_replay_cross_zone_and_revocati
     let (status, resp) = primary.handle_broker_token(unrecorded).await;
     assert_eq!((status, resp.error.as_deref()), (500, Some("audit_failed")));
     assert!(resp.token.is_none());
+}
+
+#[tokio::test]
+async fn broker_cannot_bypass_cross_zone_check_on_brokerless_zone_or_reuse_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, _) = primary(dir.path()).await;
+
+    let imac_seed = crate::mldsa::generate_seed();
+    let imac_pk = crate::mldsa::public_key_hex(&imac_seed);
+    assert!(
+        ask(
+            &primary,
+            "sami",
+            PrimaryRequest::BrokerEnroll {
+                machine: "imac".into(),
+                public_key: imac_pk.clone(),
+                users: BTreeMap::new(),
+            },
+        )
+        .await
+        .ok
+    );
+    // Reusing an active ML-DSA-65 public key on another machine name is refused.
+    assert_eq!(
+        refused(
+            &ask(
+                &primary,
+                "sami",
+                PrimaryRequest::BrokerEnroll {
+                    machine: "imac2".into(),
+                    public_key: imac_pk.clone(),
+                    users: BTreeMap::new(),
+                },
+            )
+            .await
+        ),
+        "key_enrolled"
+    );
+
+    // Add a brokerless zone (`broker: None`) and bind `gg.addis.agent.dalia` to it.
+    assert!(
+        ask(
+            &primary,
+            "sami",
+            change(PolicyChange::AddZone {
+                zone: Zone {
+                    name: name("gg.addis.zone.brokerless"),
+                    kind: ZoneKind::Machine,
+                    parent: None,
+                    broker: None,
+                    profile: None,
+                    created_at: now_epoch_seconds(),
+                    expires_at: None,
+                    revoked: false,
+                },
+            }),
+        )
+        .await
+        .ok
+    );
+    let role = Role {
+        name: name("gg.addis.role.git"),
+        allows: vec![Permission {
+            verb: Verb::Token,
+            resource: "https://git.addisresearch.com".into(),
+            scopes: vec!["git:push".into()],
+        }],
+    };
+    assert!(ask(&primary, "sami", change(PolicyChange::SetRole { role })).await.ok);
+    assert!(
+        ask(
+            &primary,
+            "sami",
+            change(PolicyChange::Bind {
+                binding: Binding {
+                    actor: "gg.addis.agent.dalia".parse().unwrap(),
+                    zone: ZoneMatch::Name("gg.addis.zone.brokerless".parse().unwrap()),
+                    role: name("gg.addis.role.git"),
+                },
+            }),
+        )
+        .await
+        .ok
+    );
+
+    // Enrolled `imac` broker MUST NOT be able to vouch for the brokerless zone.
+    let spoof = signed_broker_request(
+        &imac_seed,
+        "gg.addis.zone.brokerless",
+        "gg.addis.broker.imac",
+        "agent-dalia",
+        "gg.addis.agent.dalia",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now_epoch_seconds(),
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(spoof).await;
+    assert_eq!((status, resp.error.as_deref()), (403, Some("wrong_broker")));
+
+    // `Kind::User` is refused in step 1.
+    let app_user = signed_broker_request(
+        &imac_seed,
+        "gg.addis.zone.imac",
+        "gg.addis.broker.imac",
+        "customer",
+        "gg.addis.user.u-123",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now_epoch_seconds(),
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(app_user).await;
+    assert_eq!((status, resp.error.as_deref()), (400, Some("bad_actor")));
+
+    // Revoking `imac`'s zone via `PolicyChange::RevokeZone` syncs `harar:brokers` too.
+    assert!(
+        ask(
+            &primary,
+            "sami",
+            change(PolicyChange::RevokeZone { name: name("gg.addis.zone.imac") }),
+        )
+        .await
+        .ok
+    );
+    let brokers = ask(&primary, "sami", PrimaryRequest::BrokerList).await.brokers.unwrap();
+    assert!(brokers.iter().any(|b| b.machine == "imac" && b.revoked));
+    // Reusing a revoked ML-DSA-65 public key on another machine name is also refused.
+    assert_eq!(
+        refused(
+            &ask(
+                &primary,
+                "sami",
+                PrimaryRequest::BrokerEnroll {
+                    machine: "imac-new".into(),
+                    public_key: imac_pk,
+                    users: BTreeMap::new(),
+                },
+            )
+            .await
+        ),
+        "key_enrolled"
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_broker_floods_and_local_token_txn_audit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, _) = primary(dir.path()).await;
+
+    // Local socket token issuance records both `txn` and `by_role` in the hash-chained audit log.
+    let local_tok = ask(
+        &primary,
+        "sami",
+        PrimaryRequest::Token(TokenAsk {
+            audience: "https://git.addisresearch.com".into(),
+            scopes: vec!["git:push".into()],
+            ttl_seconds: None,
+            act: None,
+            alg: None,
+        }),
+    )
+    .await;
+    assert!(local_tok.ok);
+    let local_txn = local_tok.claims.unwrap().extra["txn"].as_str().unwrap().to_string();
+    let log_after_local = fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    let local_entry: serde_json::Value = serde_json::from_str(log_after_local.lines().last().unwrap()).unwrap();
+    assert_eq!(local_entry["txn"], local_txn);
+    assert_eq!(local_entry["by_role"], "gg.addis.role.owner");
+
+    // 50 distinct unknown broker names share one fixed `_unknown` bucket and cannot flood audit.log or memory.
+    let fake_seed = crate::mldsa::generate_seed();
+    let lines_before = log_after_local.lines().count();
+    for i in 0..50 {
+        let req = signed_broker_request(
+            &fake_seed,
+            &format!("gg.addis.zone.bogus{i}"),
+            &format!("gg.addis.broker.bogus{i}"),
+            "agent-dalia",
+            "gg.addis.agent.dalia",
+            "https://git.addisresearch.com",
+            &["git:push"],
+            now_epoch_seconds(),
+            crate::broker::generate_nonce(),
+            None,
+        );
+        let (status, resp) = primary.handle_broker_token(req).await;
+        assert_eq!((status, resp.error.as_deref()), (401, Some("unknown_broker")));
+    }
+    let lines_after_bogus = fs::read_to_string(dir.path().join("audit.log")).unwrap().lines().count();
+    assert_eq!(lines_after_bogus - lines_before, UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1);
+    assert_eq!(primary.unauth_broker_lines.lock().unwrap().per_bucket.len(), 1);
+
+    // 50 unauthenticated calls naming a revoked broker are also bounded by UNAUTH_BROKER_LINES_PER_MINUTE + 1.
+    let imac_seed = crate::mldsa::generate_seed();
+    let imac_pk = crate::mldsa::public_key_hex(&imac_seed);
+    assert!(ask(&primary, "sami", PrimaryRequest::BrokerEnroll { machine: "imac".into(), public_key: imac_pk, users: BTreeMap::new() }).await.ok);
+    assert!(ask(&primary, "sami", PrimaryRequest::BrokerRevoke { machine: "imac".into() }).await.ok);
+    let lines_before_revoked = fs::read_to_string(dir.path().join("audit.log")).unwrap().lines().count();
+    for _ in 0..50 {
+        let req = signed_broker_request(
+            &fake_seed,
+            "gg.addis.zone.imac",
+            "gg.addis.broker.imac",
+            "agent-dalia",
+            "gg.addis.agent.dalia",
+            "https://git.addisresearch.com",
+            &["git:push"],
+            now_epoch_seconds(),
+            crate::broker::generate_nonce(),
+            None,
+        );
+        let (status, resp) = primary.handle_broker_token(req).await;
+        assert_eq!((status, resp.error.as_deref()), (401, Some("broker_revoked")));
+    }
+    let final_log = fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    assert_eq!(final_log.lines().count() - lines_before_revoked, UNAUTH_BROKER_LINES_PER_MINUTE as usize + 1);
+    assert!(crate::audit::verify_chain(&final_log).is_ok());
+}
+
+#[tokio::test]
+async fn broker_http_reader_rejects_framing_smuggling_variants() {
+    let bad_requests: &[&[u8]] = &[
+        // Bare LF double-newline smuggling hiding Transfer-Encoding before CRLFCRLF
+        b"POST /v1/broker/token HTTP/1.1\r\nHost: x\r\nContent-Length: 2\n\nTransfer-Encoding: chunked\r\n\r\n{}",
+        // Whitespace before colon (RFC 9112 §5.1)
+        b"POST /v1/broker/token HTTP/1.1\r\nHost: x\r\nContent-Length : 2\r\n\r\n{}",
+        // Plus sign in Content-Length (RFC 9110 1*DIGIT)
+        b"POST /v1/broker/token HTTP/1.1\r\nHost: x\r\nContent-Length: +2\r\n\r\n{}",
+        // Duplicate identical Content-Length headers
+        b"POST /v1/broker/token HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        // Transfer-Encoding header
+        b"POST /v1/broker/token HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        // Bare CR inside header line
+        b"POST /v1/broker/token HTTP/1.1\r\nHost: x\rfoo\r\nContent-Length: 2\r\n\r\n{}",
+    ];
+    for raw in bad_requests {
+        let mut cursor = std::io::Cursor::new(*raw);
+        assert!(
+            matches!(read_http_with_body(&mut cursor, MAX_BROKER_BODY_BYTES).await, Err(HttpReadError::BadRequest)),
+            "expected BadRequest for {:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+
+    // Well-formed request parses cleanly.
+    let good = b"POST /v1/broker/token HTTP/1.1\r\nHost: 127.0.0.1:8442\r\nContent-Length: 2\r\n\r\n{}";
+    let mut cursor = std::io::Cursor::new(&good[..]);
+    let (req, body) = read_http_with_body(&mut cursor, MAX_BROKER_BODY_BYTES).await.ok().unwrap();
+    assert_eq!((req.method.as_str(), req.path.as_str(), body.as_slice()), ("POST", "/v1/broker/token", b"{}".as_slice()));
 }

@@ -549,6 +549,104 @@ fn remote_broker_end_to_end_cli_peercred_mldsa_and_audit() {
         .0,
         413
     );
+    for raw_bad in [
+        "POST /v1/broker/token HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        "POST /v1/broker/token HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+    ] {
+        let mut s = TcpStream::connect(&primary.broker_addr).unwrap();
+        s.write_all(raw_bad.as_bytes()).unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        assert!(resp.starts_with("HTTP/1.1 400 "), "{resp:?}");
+    }
+
+    // 8b. `--public-key-file` (JSON from keygen) + `--map-file` (0666 refused, 0600 accepted).
+    let simien_key = primary.dir.path().join("simien.key");
+    let simien_keygen = primary.ok(
+        &primary.socket,
+        &["broker", "keygen", "--out", simien_key.to_str().unwrap()],
+    );
+    let simien_pk_file = primary.dir.path().join("simien.pub.json");
+    fs::write(&simien_pk_file, serde_json::to_vec(&simien_keygen).unwrap()).unwrap();
+    let enrolled_simien = primary.ok(
+        &primary.socket,
+        &[
+            "policy",
+            "broker",
+            "enroll",
+            "simien",
+            "--public-key-file",
+            simien_pk_file.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        enrolled_simien["broker"]["zone"],
+        "com.addisresearch.zone.simien"
+    );
+    primary.ok(
+        &primary.socket,
+        &[
+            "policy",
+            "bind",
+            "com.addisresearch.agent.dalia",
+            "--role",
+            "com.addisresearch.role.git-forge",
+            "--zone",
+            "com.addisresearch.zone.simien",
+        ],
+    );
+    let map_file = primary.dir.path().join("map.json");
+    fs::write(
+        &map_file,
+        serde_json::to_vec(&serde_json::json!({
+            "users": { me(): "com.addisresearch.agent.dalia" }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&map_file, fs::Permissions::from_mode(0o666)).unwrap();
+    let bad_map_out = Command::new(env!("CARGO_BIN_EXE_harar"))
+        .arg("broker")
+        .args([
+            "--socket",
+            primary.dir.path().join("simien-bad.sock").to_str().unwrap(),
+        ])
+        .args(["--org", ORG, "--machine", "simien"])
+        .args(["--key", simien_key.to_str().unwrap()])
+        .args(["--primary", &primary_url])
+        .args(["--map-file", map_file.to_str().unwrap()])
+        .output()
+        .expect("run harar broker with 0666 map file");
+    assert!(!bad_map_out.status.success());
+    assert!(String::from_utf8_lossy(&bad_map_out.stderr).contains("refusing --map-file"));
+
+    fs::set_permissions(&map_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let simien_sock = primary.dir.path().join("simien.sock");
+    let _simien_broker = spawn_broker(
+        primary.dir.path(),
+        &simien_sock,
+        "simien",
+        &simien_key,
+        &primary_url,
+        &["--map-file", map_file.to_str().unwrap()],
+    );
+    let simien_tok = primary.ok(
+        &simien_sock,
+        &["token", "--aud", GIT_AUD, "--scope", "git:push"],
+    );
+    let simien_claims = oidc::verify_identity(
+        &jwks,
+        simien_tok["token"].as_str().unwrap(),
+        ISSUER_URL,
+        GIT_AUD,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(simien_claims.extra["zone"], "com.addisresearch.zone.simien");
+    assert_eq!(
+        simien_claims.extra["via"],
+        "com.addisresearch.broker.simien"
+    );
 
     // 9. Revoking `imac` on the primary takes effect immediately.
     primary.ok(&primary.socket, &["policy", "broker", "revoke", "imac"]);

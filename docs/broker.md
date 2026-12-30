@@ -70,16 +70,28 @@ credentials into agent home directories.
   10. `ts` (`u64` BE Unix epoch seconds)
   11. `nonce` (string, 32–64 hex chars, >= 128 bits CSPRNG)
   12. `txn` (`0x00` for `None`, `0x01 || string` for `Some`)
+- **Single-primary-per-key rule:** Each machine's ML-DSA-65 keypair is bound to
+  one org (included in canonical bytes) and must be enrolled on at most one
+  primary for that org. Never reuse a machine's ML-DSA-65 keypair across
+  separate primaries.
+- **Transport security:** `harar broker` disables HTTP redirects
+  (`max_redirects(0)`) and ignores `HTTP_PROXY`/`HTTPS_PROXY` environment
+  variables (`proxy(None)`). When `--primary` uses `https://`, Harar negotiates
+  PQ-hybrid `X25519MLKEM768` TLS via `aws-lc-rs`. Because minted bearer JWTs
+  are returned in the HTTP response body, prefer `https://` whenever the path
+  is not already protected by a private WireGuard/Tailscale overlay.
 
 ## Verification Order (Fail-Closed)
 
 On `POST /v1/broker/token` (body capped at 32 KiB, `Transfer-Encoding` and
 conflicting `Content-Length` headers rejected):
 
-1. Validate structural fields (`algorithm == "ml-dsa-65"`, org/kind checks,
-   valid `os_user`, `nonce`, `txn`, `audience`, `scopes`, `act.is_none()`).
+1. Validate structural fields (`algorithm == "ml-dsa-65"`, org/kind checks
+   including rejecting `Kind::User`, valid `os_user`, `nonce`, `txn`,
+   `audience`, `scopes`, `act.is_none()`).
 2. Look up enrolled broker by `broker` name; reject unknown (`401 unknown_broker`)
-   or revoked (`401 broker_revoked`).
+   or revoked (`401 broker_revoked`) with bounded per-bucket and global
+   unauthenticated audit rate limiting.
 3. Enforce timestamp skew `|now - ts| <= 30s` (`401 timestamp_skew`).
 4. Verify ML-DSA-65 signature with context `harar.broker.token.v1` **before**
    touching the replay cache (`401 invalid_signature`) so unauthenticated
@@ -87,10 +99,12 @@ conflicting `Content-Length` headers rejected):
 5. Check and record `(broker, lowercase(nonce))` in the bounded replay cache
    (90s retention > 2 × 30s skew, cap 65,536 entries; `401 replay_detected` /
    `503 replay_cache_full`).
-6. If the enrolled broker specifies a primary-side `users` allowlist, verify
+6. Verify `payload.zone == enrolled.zone` (`403 wrong_broker`) and, if the
+   enrolled broker specifies a primary-side `users` allowlist, verify
    `users[os_user] == actor` (`403 unmapped_os_user`).
-7. Re-check revocation and evaluate `Policy::decide` natively under lock for
-   `(actor, zone, via: Some(broker), Action::Token { audience, scopes })`.
+7. Re-check revocation, verify `policy.zone(&payload.zone).broker == Some(&enrolled.broker)`
+   (preventing bypass on brokerless zones), and evaluate `Policy::decide`
+   natively under lock for `(actor, zone, via: Some(broker), Action::Token { audience, scopes })`.
 8. Issue the JWT carrying `org`, `zone`, `via`, `txn`, append a hash-chained
    entry to `audit.log` (`SHA-256("harar.audit.v1\0" || prev_hash || canonical_row)`),
    and return the token only if the audit write succeeds.

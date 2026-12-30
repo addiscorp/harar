@@ -158,6 +158,10 @@ impl BrokerTokenPayload {
     /// machine broker's ML-DSA-65 signature (with FIPS 204 context
     /// `BROKER_TOKEN_CONTEXT`).
     pub fn canonical_bytes(&self) -> Vec<u8> {
+        debug_assert!(
+            self.ask.act.is_none(),
+            "BrokerTokenPayload::canonical_bytes does not encode ask.act"
+        );
         fn push_str(out: &mut Vec<u8>, s: &str) {
             let bytes = s.as_bytes();
             out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());

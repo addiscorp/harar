@@ -205,10 +205,9 @@ pub(crate) fn write_broker_secret_key(path: &Path, seed: &[u8; mldsa::SEED_BYTES
         .with_context(|| format!("create ML-DSA-65 broker key {}", path.display()))?;
     file.write_all(encoded.as_bytes())
         .and_then(|()| file.write_all(b"\n"))
+        .and_then(|()| file.set_permissions(fs::Permissions::from_mode(0o400)))
         .and_then(|()| file.sync_all())
         .with_context(|| format!("write ML-DSA-65 broker key {}", path.display()))?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o400))
-        .with_context(|| format!("chmod 0400 {}", path.display()))?;
     Ok(())
 }
 
@@ -452,6 +451,8 @@ fn validate_primary_url(url: &str) -> Result<String> {
 fn build_http_agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .tls_config(harar::edge::tls_config().build())
+        .max_redirects(0)
+        .proxy(None)
         .timeout_global(Some(PRIMARY_HTTP_TIMEOUT))
         .http_status_as_error(false)
         .build()
@@ -477,10 +478,7 @@ async fn serve(cmd: BrokerCmd) -> Result<()> {
     let mut users = BTreeMap::new();
     let mut agent_prefix = None;
     if let Some(map_file) = &cmd.map_file {
-        let raw = fs::read_to_string(map_file)
-            .with_context(|| format!("read --map-file {}", map_file.display()))?;
-        let parsed: MapFile = serde_json::from_str(&raw)
-            .with_context(|| format!("parse --map-file {}", map_file.display()))?;
+        let parsed = load_map_file(map_file)?;
         users.extend(parsed.users);
         agent_prefix = parsed.agent_prefix;
     }
@@ -652,6 +650,7 @@ fn forward_to_primary(
         .header("content-type", "application/json")
         .send(&body)
         .with_context(|| format!("POST {url}"))?;
+    let status = response.status().as_u16();
     let mut reply_bytes = Vec::new();
     response
         .body_mut()
@@ -666,12 +665,43 @@ fn forward_to_primary(
     }
     let parsed: PrimaryResponse = serde_json::from_slice(&reply_bytes).with_context(|| {
         format!(
-            "decode primary response (HTTP {}): {}",
-            response.status().as_u16(),
+            "decode primary response (HTTP {status}): {}",
             String::from_utf8_lossy(&reply_bytes)
         )
     })?;
+    if status != 200 && parsed.ok {
+        return Err(anyhow!(
+            "primary returned HTTP {status} with ok=true; refusing inconsistent response"
+        ));
+    }
     Ok(parsed)
+}
+
+/// Loads `--map-file` safely: refuses symlinks (`O_NOFOLLOW`), non-regular
+/// files, files owned by neither root nor the current euid, and any
+/// group- or world-writable file (`mode & 0o022 != 0`).
+pub(crate) fn load_map_file(path: &Path) -> Result<MapFile> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .with_context(|| format!("open --map-file {}", path.display()))?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_file()
+        || (meta.uid() != euid && meta.uid() != 0)
+        || meta.permissions().mode() & 0o022 != 0
+    {
+        return Err(anyhow!(
+            "refusing --map-file {} that is not a non-group/world-writable regular file owned by this user or root",
+            path.display()
+        ));
+    }
+    let mut raw = String::new();
+    file.read_to_string(&mut raw)
+        .with_context(|| format!("read --map-file {}", path.display()))?;
+    serde_json::from_str(&raw).with_context(|| format!("parse --map-file {}", path.display()))
 }
 
 #[cfg(test)]
