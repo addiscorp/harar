@@ -312,7 +312,53 @@ impl VaultClient {
 
     /// What `actor` (default: you) would be allowed, without doing it.
     pub async fn decide(&self, actor: Option<model::Name>, action: model::Action) -> Result<String, VaultClientError> {
-        self.ask(&PrimaryRequest::Decide { actor, action }).await?.decision.ok_or_else(|| VaultClientError::InvalidResponse("no decision".into()))
+        self.decide_in_zone(actor, None, action).await
+    }
+
+    /// What `actor` (default: you) in `zone` (default: this primary's machine
+    /// zone) would be allowed, without doing it.
+    pub async fn decide_in_zone(
+        &self,
+        actor: Option<model::Name>,
+        zone: Option<model::Name>,
+        action: model::Action,
+    ) -> Result<String, VaultClientError> {
+        self.ask(&PrimaryRequest::Decide { actor, zone, action })
+            .await?
+            .decision
+            .ok_or_else(|| VaultClientError::InvalidResponse("no decision".into()))
+    }
+
+    /// Enrolls a remote machine broker pinned to its ML-DSA-65 public key.
+    /// Returns the enrolled broker metadata, or a pending approval request once
+    /// approver devices exist.
+    pub async fn broker_enroll(
+        &self,
+        machine: &str,
+        public_key: &str,
+        users: std::collections::BTreeMap<String, model::Name>,
+    ) -> Result<EnrolledBrokerResult, VaultClientError> {
+        let response = self
+            .ask(&PrimaryRequest::BrokerEnroll {
+                machine: machine.into(),
+                public_key: public_key.into(),
+                users,
+            })
+            .await?;
+        Ok(EnrolledBrokerResult {
+            broker: response.broker,
+            pending: response.pending,
+        })
+    }
+
+    /// Lists enrolled remote machine brokers at the primary.
+    pub async fn broker_list(&self) -> Result<Vec<primary::EnrolledBroker>, VaultClientError> {
+        Ok(self.ask(&PrimaryRequest::BrokerList).await?.brokers.unwrap_or_default())
+    }
+
+    /// Revokes an enrolled remote machine broker and its machine zone at once.
+    pub async fn broker_revoke(&self, machine: &str) -> Result<(), VaultClientError> {
+        self.ask(&PrimaryRequest::BrokerRevoke { machine: machine.into() }).await.map(drop)
     }
 
     /// Generates a new ML-DSA-65 (FIPS 204) signing key inside `harar agent`.
@@ -394,6 +440,15 @@ impl Secrets<'_> {
         }
         Ok(values)
     }
+}
+
+/// What `broker_enroll` did.
+#[derive(Debug)]
+pub struct EnrolledBrokerResult {
+    /// Enrolled at once.
+    pub broker: Option<primary::EnrolledBroker>,
+    /// Or waiting for a human to approve (`hosts.enroll`).
+    pub pending: Option<primary::Pending>,
 }
 
 /// What `add_device` did.
@@ -511,6 +566,78 @@ mod tests {
                 "name": "gild-root",
                 "message_b64": "aGVsbG8=",
                 "context_b64": "Z2lsZC10cnVzdC92MS9lbnRyeQ=="
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn broker_and_zone_decide_methods_send_expected_primary_requests() {
+        let (_dir, socket, mut requests) = harar(|r| match r["op"].as_str() {
+            Some("broker_enroll") => serde_json::json!({
+                "ok": true,
+                "broker": {
+                    "machine": "imac",
+                    "zone": "com.addisresearch.zone.imac",
+                    "broker": "com.addisresearch.broker.imac",
+                    "algorithm": "ml-dsa-65",
+                    "public_key": "aa",
+                    "fingerprint": "ABCD-1234",
+                    "enrolled_at": 1_800_000_000u64,
+                    "enrolled_by": "com.addisresearch.human.sami",
+                    "revoked": false
+                }
+            })
+            .to_string(),
+            Some("broker_list") => r#"{"ok":true,"brokers":[]}"#.into(),
+            Some("broker_revoke") => r#"{"ok":true}"#.into(),
+            Some("decide") => r#"{"ok":true,"decision":"allow by com.addisresearch.role.git"}"#.into(),
+            _ => r#"{"ok":false,"error":"bad_request"}"#.into(),
+        })
+        .await;
+        let v = VaultClient::from_socket_path(&socket);
+
+        let enrolled = v
+            .broker_enroll("imac", "aa", std::collections::BTreeMap::new())
+            .await
+            .unwrap();
+        assert_eq!(enrolled.broker.unwrap().machine, "imac");
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            serde_json::json!({ "op": "broker_enroll", "machine": "imac", "public_key": "aa" })
+        );
+
+        assert!(v.broker_list().await.unwrap().is_empty());
+        assert_eq!(requests.recv().await.unwrap(), serde_json::json!({ "op": "broker_list" }));
+
+        v.broker_revoke("imac").await.unwrap();
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            serde_json::json!({ "op": "broker_revoke", "machine": "imac" })
+        );
+
+        let decision = v
+            .decide_in_zone(
+                Some("com.addisresearch.agent.dalia".parse().unwrap()),
+                Some("com.addisresearch.zone.imac".parse().unwrap()),
+                model::Action::Token {
+                    audience: "https://git.addisresearch.com".into(),
+                    scopes: vec!["git:push".into()],
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(decision, "allow by com.addisresearch.role.git");
+        assert_eq!(
+            requests.recv().await.unwrap(),
+            serde_json::json!({
+                "op": "decide",
+                "actor": "com.addisresearch.agent.dalia",
+                "zone": "com.addisresearch.zone.imac",
+                "action": {
+                    "verb": "token",
+                    "audience": "https://git.addisresearch.com",
+                    "scopes": ["git:push"]
+                }
             })
         );
     }

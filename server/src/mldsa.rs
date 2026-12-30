@@ -8,9 +8,10 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use ml_dsa::{ExpandedSigningKey, Keypair, MlDsa65, Seed, SigningKey};
+use ml_dsa::{ExpandedSigningKey, Keypair, MlDsa65, Seed, Signature, SigningKey, VerifyingKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 pub(crate) const ALGORITHM: &str = "ml-dsa-65";
@@ -124,6 +125,69 @@ pub(crate) fn sign_deterministic(
     let encoded = sig.encode();
     debug_assert_eq!(encoded.len(), SIGNATURE_BYTES);
     Ok(encode_hex(encoded.as_slice()))
+}
+
+/// Validates a hex-encoded 1952-byte ML-DSA-65 public key and returns it
+/// normalized to lowercase hex (3904 chars).
+pub(crate) fn normalize_public_key_hex(public_hex: &str) -> Result<String, &'static str> {
+    let trimmed = public_hex.trim();
+    if trimmed.len() != PUBLIC_KEY_BYTES * 2 {
+        return Err("bad_public_key");
+    }
+    let pk_bytes = decode_hex(trimmed).map_err(|_| "bad_public_key")?;
+    let pk_arr: [u8; PUBLIC_KEY_BYTES] = pk_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| "bad_public_key")?;
+    // Confirm the bytes decode cleanly as an ML-DSA-65 verifying key.
+    let vk = VerifyingKey::<MlDsa65>::decode(&pk_arr.into());
+    Ok(encode_hex(vk.encode().as_slice()))
+}
+
+/// Human-verifiable 32-bit SHA-256 fingerprint (`XXXX-XXXX`) of an ML-DSA-65
+/// public key, matching Harar's enrollment code format.
+pub(crate) fn public_key_fingerprint(public_hex: &str) -> Result<String, &'static str> {
+    let normalized = normalize_public_key_hex(public_hex)?;
+    let pk_bytes = decode_hex(&normalized).map_err(|_| "bad_public_key")?;
+    let digest = Sha256::digest(&pk_bytes);
+    Ok(format!(
+        "{:02X}{:02X}-{:02X}{:02X}",
+        digest[0], digest[1], digest[2], digest[3]
+    ))
+}
+
+/// Verifies a hex-encoded 3309-byte ML-DSA-65 signature over `message` with
+/// FIPS 204 `context` (at most 255 bytes) against a hex-encoded 1952-byte
+/// ML-DSA-65 public key. Never panics on malformed inputs.
+pub(crate) fn verify_signature(
+    public_hex: &str,
+    message: &[u8],
+    context: &[u8],
+    sig_hex: &str,
+) -> bool {
+    if context.len() > MAX_CONTEXT_BYTES
+        || public_hex.len() != PUBLIC_KEY_BYTES * 2
+        || sig_hex.len() != SIGNATURE_BYTES * 2
+    {
+        return false;
+    }
+    let Ok(pk_bytes) = decode_hex(public_hex) else {
+        return false;
+    };
+    let Ok(pk_arr): Result<[u8; PUBLIC_KEY_BYTES], _> = pk_bytes.as_slice().try_into() else {
+        return false;
+    };
+    let Ok(sig_bytes) = decode_hex(sig_hex) else {
+        return false;
+    };
+    let Ok(sig_arr): Result<[u8; SIGNATURE_BYTES], _> = sig_bytes.as_slice().try_into() else {
+        return false;
+    };
+    let vk = VerifyingKey::<MlDsa65>::decode(&pk_arr.into());
+    let Some(sig) = Signature::<MlDsa65>::decode(&sig_arr.into()) else {
+        return false;
+    };
+    vk.verify_with_context(message, context, &sig)
 }
 
 pub(crate) fn encode_hex(bytes: &[u8]) -> String {
@@ -320,5 +384,40 @@ mod tests {
         assert_eq!(decode_hex("000f10ABff").unwrap(), sample);
         assert!(decode_hex("abc").is_err());
         assert!(decode_hex("zz").is_err());
+    }
+
+    #[test]
+    fn public_verify_and_fingerprint_handle_valid_and_malformed_inputs() {
+        let seed = [0x99u8; SEED_BYTES];
+        let pk = public_key_hex(&seed);
+        let msg = b"broker request bytes";
+        let ctx = b"harar.broker.token.v1";
+        let sig = sign_deterministic(&seed, msg, ctx).unwrap();
+
+        assert_eq!(
+            normalize_public_key_hex(&pk.to_ascii_uppercase()).unwrap(),
+            pk
+        );
+        let fp = public_key_fingerprint(&pk).unwrap();
+        assert_eq!(fp.len(), 9);
+        assert_eq!(fp.as_bytes()[4], b'-');
+        assert_eq!(
+            public_key_fingerprint(&pk.to_ascii_uppercase()).unwrap(),
+            fp
+        );
+
+        assert!(verify_signature(&pk, msg, ctx, &sig));
+        assert!(!verify_signature(&pk, b"tampered", ctx, &sig));
+        assert!(!verify_signature(&pk, msg, b"wrong.ctx", &sig));
+        assert!(!verify_signature("deadbeef", msg, ctx, &sig));
+        assert!(!verify_signature(&pk, msg, ctx, "deadbeef"));
+        assert!(!verify_signature(
+            &pk,
+            msg,
+            &[0u8; MAX_CONTEXT_BYTES + 1],
+            &sig
+        ));
+        assert!(normalize_public_key_hex("deadbeef").is_err());
+        assert!(normalize_public_key_hex(&"z".repeat(PUBLIC_KEY_BYTES * 2)).is_err());
     }
 }

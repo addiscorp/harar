@@ -29,6 +29,8 @@ pub struct Cli {
 enum Command {
     /// Run an org's primary: its policy, secrets and identity tokens.
     Serve(crate::primary::Serve),
+    /// Run a remote machine broker (or manage its ML-DSA-65 machine key).
+    Broker(crate::broker::BrokerCmd),
     Agent(agent::Agent),
     Unlock(agent::Unlock),
     Lock(agent::Lock),
@@ -76,6 +78,7 @@ fn default_socket() -> PathBuf {
 pub async fn run() -> anyhow::Result<()> {
     match Cli::parse().command {
         Command::Serve(cmd) => crate::primary::run(cmd).await,
+        Command::Broker(cmd) => crate::broker::run(cmd).await,
         Command::Agent(cmd) => agent::run(cmd).await,
         Command::Unlock(cmd) => agent::unlock(cmd).await,
         Command::Lock(cmd) => agent::lock(cmd).await,
