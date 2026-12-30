@@ -6,25 +6,38 @@
 //! local socket, which the policy maps to an actor. Every local caller is in
 //! this machine's zone, vouched for by this machine's broker.
 
-use crate::common::{PeerCred, load_keys, now_epoch_seconds, peer_credentials, read_request_bytes, write_encrypted_keys};
+use crate::audit::{AuditChain, AuditRecord};
+use crate::broker::{
+    MAX_BROKER_BODY_BYTES, MAX_BROKER_SCOPES, ReplayCache, generate_txn, parse_broker_listen,
+    valid_nonce, valid_os_user, valid_txn,
+};
+use crate::common::{
+    PeerCred, bind_unix_socket, load_keys, now_epoch_seconds, peer_credentials, read_request_bytes,
+    write_encrypted_keys,
+};
+use crate::mldsa;
 use crate::store::{envelope, postgres};
 use anyhow::{Context, Result, anyhow};
 use clap::Args;
+use harar::approvals::{self, Approval, ApprovalRequest, ApprovalRule, ApproverDevice, DeviceKind, Widens};
 use harar::model::{Action, Binding, Decision, Kind, Name, Org, Permission, Policy, Request, Role, Verb, Zone, ZoneKind, ZoneMatch};
 use harar::oidc::{self, Alg, IdentityRequest};
-use harar::approvals::{self, Approval, ApprovalRequest, ApprovalRule, ApproverDevice, DeviceKind, Widens};
-use harar::primary::{ActorView, Notice, Pending, PolicyChange, PolicyView, PrimaryRequest, PrimaryResponse, Waiting, waiting_detail};
+use harar::primary::{
+    ActorView, BROKER_TOKEN_CONTEXT, EnrolledBroker, MAX_BROKER_TIMESTAMP_SKEW_SECONDS, Notice,
+    Pending, PolicyChange, PolicyView, PrimaryRequest, PrimaryResponse, SignedBrokerTokenRequest,
+    Waiting, waiting_detail,
+};
 use harar::recovery::{StoredCode, replace_recovery_codes, use_recovery_code};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, UnixListener, UnixStream};
+use tokio::net::{TcpListener, UnixStream};
 use tokio::sync::Mutex;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -54,6 +67,12 @@ const NOTICE_SECONDS: u64 = 7 * 24 * 3600;
 const MAX_NOTICES: usize = 32;
 /// The org's members (architecture, §2a): name → who added it, and when.
 const ACTORS_KEY: &str = "harar:actors";
+/// Enrolled remote machine brokers pinned to their ML-DSA-65 public keys.
+const BROKERS_KEY: &str = "harar:brokers";
+/// Enrolling a remote machine broker: reserved (`hosts.*`, architecture §6).
+const HOSTS_ENROLL_CLASS: &str = "hosts.enroll";
+/// At most this many enrolled remote machine brokers.
+const MAX_BROKERS: usize = 256;
 /// At most this many members, so the registry stays a small entry.
 const MAX_ACTORS: usize = 4096;
 /// How long a request waits for a person before it lapses.
@@ -117,6 +136,10 @@ pub struct Serve {
     /// A TCP address serving only the discovery document and JWKS.
     #[arg(long)]
     public_listen: Option<String>,
+    /// An explicit TCP address (e.g. a tailnet IP:port, never 0.0.0.0 or ::)
+    /// accepting ML-DSA-65 signed token requests from enrolled remote brokers.
+    #[arg(long)]
+    broker_listen: Option<String>,
 }
 
 /// Where the keys live.
@@ -133,17 +156,25 @@ pub(crate) struct Primary {
     storage: Storage,
     issuer: oidc::Issuer,
     audit_log: PathBuf,
+    audit_chain: AuditChain,
     /// Whether an OS user exists on this machine. Only users that do may be
     /// mapped, so the lockout guard never counts a typo as an owner.
     user_exists: fn(&str) -> bool,
     /// Audit lines for unknown callers, per uid and minute, so one local user
     /// can't fill the audit log.
     unknown_lines: std::sync::Mutex<HashMap<u32, (u64, u32)>>,
+    /// Replay nonce cache for verified remote machine broker requests.
+    replay_cache: ReplayCache,
+    /// Audit lines for unauthenticated remote broker calls, per broker label
+    /// and minute, so a tailnet flood can't fill the audit log.
+    unauth_broker_lines: std::sync::Mutex<HashMap<String, (u64, u32)>>,
 }
 
 /// Audit lines kept per unknown uid per minute; past this, one line says the
 /// rest were left out.
 const UNKNOWN_LINES_PER_MINUTE: u32 = 5;
+/// Audit lines kept per unauthenticated remote broker name per minute.
+const UNAUTH_BROKER_LINES_PER_MINUTE: u32 = 20;
 
 /// What answering a request comes to: a reply, or a new key map to save
 /// (and, once it is saved, what to answer).
@@ -247,6 +278,19 @@ fn store_actors(keys: &mut HashMap<String, String>, actors: &BTreeMap<Name, Memb
     keys.insert(ACTORS_KEY.into(), serde_json::to_string(&listed).expect("members serialize"));
 }
 
+fn load_brokers(keys: &HashMap<String, String>) -> Vec<EnrolledBroker> {
+    keys.get(BROKERS_KEY)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+fn store_brokers(keys: &mut HashMap<String, String>, brokers: &[EnrolledBroker]) {
+    keys.insert(
+        BROKERS_KEY.into(),
+        serde_json::to_string(brokers).expect("brokers serialize"),
+    );
+}
+
 /// Whether `actor` can be a member here: a human or an agent of this org.
 fn member_kind(org: &Org, actor: &Name) -> bool {
     actor.org() == org && matches!(actor.kind(), Kind::Human | Kind::Agent)
@@ -282,6 +326,7 @@ fn same_change(a: &Waiting, b: &Waiting) -> bool {
         (Waiting::Device { device: a }, Waiting::Device { device: b }) => a.public_key.x == b.public_key.x && a.public_key.y == b.public_key.y,
         (Waiting::RecoveryCodes { human: a }, Waiting::RecoveryCodes { human: b }) => a == b,
         (Waiting::RemoveDevice { id: a, .. }, Waiting::RemoveDevice { id: b, .. }) => a == b,
+        (Waiting::BrokerEnroll { broker: a }, Waiting::BrokerEnroll { broker: b }) => a.machine == b.machine,
         _ => false,
     }
 }
@@ -296,6 +341,9 @@ fn describe(request: &ApprovalRequest, waiting: &Waiting) -> String {
         }
         Waiting::RecoveryCodes { human } => format!("replace the recovery codes of {human} (the old ones stop working)"),
         Waiting::RemoveDevice { id, human } => format!("revoke the approver device {id} of {human}"),
+        Waiting::BrokerEnroll { broker } => {
+            format!("enroll remote machine broker {} ({}) with ML-DSA-65 key {}", broker.zone, broker.broker, broker.fingerprint)
+        }
     };
     let zone = request.zone.as_ref().map(Name::to_string).unwrap_or_default();
     format!("[{} on {}] {who}, at {zone}, asks to {what}", request.class, request.primary)
@@ -433,24 +481,76 @@ impl Primary {
     }
 
     fn audit(&self, peer: &PeerCred, actor: Option<&Name>, op: &str, subject: Option<&str>, result: &str) -> Result<()> {
-        let line = serde_json::json!({
-            "at": now_epoch_seconds(),
-            "uid": peer.uid,
-            "pid": peer.pid,
-            "actor": actor.map(Name::to_string),
-            "zone": self.zone.to_string(),
-            "op": op,
-            "subject": subject,
-            "result": result,
-        });
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&self.audit_log)
-            .and_then(|mut file| writeln!(file, "{line}"))
-            .with_context(|| format!("audit {}", self.audit_log.display()))
+        self.audit_chain
+            .append(
+                &self.audit_log,
+                AuditRecord {
+                    at: now_epoch_seconds(),
+                    txn: None,
+                    uid: Some(peer.uid),
+                    pid: Some(peer.pid),
+                    os_user: peer.username.clone(),
+                    actor: actor.map(Name::to_string),
+                    zone: self.zone.to_string(),
+                    via: Some(self.broker.to_string()),
+                    op: op.to_string(),
+                    subject: subject.map(str::to_string),
+                    by_role: None,
+                    result: result.to_string(),
+                },
+            )
+            .map(drop)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn audit_broker(
+        &self,
+        txn: Option<&str>,
+        os_user: Option<&str>,
+        actor: Option<&Name>,
+        zone: &str,
+        via: Option<&str>,
+        subject: Option<&str>,
+        by_role: Option<&Name>,
+        result: &str,
+    ) -> Result<()> {
+        self.audit_chain
+            .append(
+                &self.audit_log,
+                AuditRecord {
+                    at: now_epoch_seconds(),
+                    txn: txn.map(str::to_string),
+                    uid: None,
+                    pid: None,
+                    os_user: os_user.map(str::to_string),
+                    actor: actor.map(Name::to_string),
+                    zone: zone.to_string(),
+                    via: via.map(str::to_string),
+                    op: "broker_token".to_string(),
+                    subject: subject.map(str::to_string),
+                    by_role: by_role.map(Name::to_string),
+                    result: result.to_string(),
+                },
+            )
+            .map(drop)
+    }
+
+    fn unauth_broker_line(&self, key: &str, reason: &'static str) -> Option<&'static str> {
+        let minute = now_epoch_seconds() / 60;
+        let mut lines = self
+            .unauth_broker_lines
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        lines.retain(|_, (at, _)| *at == minute);
+        let (_, count) = lines.entry(key.to_string()).or_insert((minute, 0));
+        *count += 1;
+        match *count {
+            n if n <= UNAUTH_BROKER_LINES_PER_MINUTE => Some(reason),
+            n if n == UNAUTH_BROKER_LINES_PER_MINUTE + 1 => {
+                Some("more_unauth_broker_calls_this_minute_not_logged")
+            }
+            _ => None,
+        }
     }
 
     pub(crate) async fn handle(&self, peer: &PeerCred, request: PrimaryRequest) -> PrimaryResponse {
@@ -584,10 +684,12 @@ impl Primary {
                 if let Err(reason) = self.check(&policy, actor, &action) {
                     return (subject, refuse(reason));
                 }
+                let txn = generate_txn();
                 let mut extra = BTreeMap::new();
                 extra.insert("org".into(), serde_json::Value::String(self.org.to_string()));
                 extra.insert("zone".into(), serde_json::Value::String(self.zone.to_string()));
                 extra.insert("via".into(), serde_json::Value::String(self.broker.to_string()));
+                extra.insert("txn".into(), serde_json::Value::String(txn));
                 let identity = IdentityRequest {
                     sub: actor.to_string(),
                     aud: ask.audience,
@@ -609,13 +711,32 @@ impl Primary {
                 let view = PolicyView { policy, users, zone: self.zone.clone(), broker: self.broker.clone() };
                 (None, reply(PrimaryResponse { policy: Some(view), ..PrimaryResponse::ok() }))
             }
-            PrimaryRequest::Decide { actor: asked, action } => {
+            PrimaryRequest::Decide { actor: asked, zone: asked_zone, action } => {
                 if let Err(reason) = self.check(&policy, actor, &Action::Approve { class: "policy.show".into() }) {
                     return (None, refuse(reason));
                 }
-                let decision = match self.check(&policy, asked.as_ref().unwrap_or(actor), &action) {
-                    Ok(by_role) => format!("allow by {by_role}"),
-                    Err(reason) => reason.to_string(),
+                let target_actor = asked.as_ref().unwrap_or(actor);
+                let decision = match asked_zone {
+                    None => match self.check(&policy, target_actor, &action) {
+                        Ok(by_role) => format!("allow by {by_role}"),
+                        Err(reason) => reason.to_string(),
+                    },
+                    Some(zone_name) => {
+                        if let Action::Read { path } | Action::Write { path } | Action::Send { path, .. } = &action
+                            && reserved(path)
+                        {
+                            "reserved_key".to_string()
+                        } else {
+                            let via = policy.zone(&zone_name).and_then(|z| z.broker.as_ref());
+                            match policy.decide(
+                                &Request { actor: target_actor, zone: &zone_name, via, action: &action, session: None },
+                                now_epoch_seconds(),
+                            ) {
+                                Decision::Allow { by_role } => format!("allow by {by_role}"),
+                                Decision::Deny(reason) => reason.as_str().to_string(),
+                            }
+                        }
+                    }
                 };
                 (None, reply(PrimaryResponse { decision: Some(decision), ..PrimaryResponse::ok() }))
             }
@@ -854,7 +975,113 @@ impl Primary {
                     Err(reason) => (subject, refuse(reason)),
                 }
             }
+            PrimaryRequest::BrokerEnroll { machine, public_key, users: broker_users } => {
+                let subject = Some(format!("enroll broker {machine}"));
+                if let Err(reason) = self.check(&policy, actor, &Action::Approve { class: HOSTS_ENROLL_CLASS.into() }) {
+                    return (subject, refuse(reason));
+                }
+                let enrolled = match self.prepare_broker_enroll(keys, &policy, actor, &machine, &public_key, broker_users) {
+                    Ok(enrolled) => enrolled,
+                    Err(reason) => return (subject, refuse(reason)),
+                };
+                let mut next = keys.clone();
+                if load_devices(keys).iter().any(|device| !device.revoked) {
+                    return match self.wait(&mut next, actor, HOSTS_ENROLL_CLASS, false, Waiting::BrokerEnroll { broker: enrolled }) {
+                        Ok(pending) => (subject, Outcome::CommitWith(next, Box::new(PrimaryResponse { pending: Some(pending), ..PrimaryResponse::ok() }))),
+                        Err(reason) => (subject, refuse(reason)),
+                    };
+                }
+                let mut next_policy = policy.clone();
+                let mut brokers = load_brokers(keys);
+                if let Err(reason) = apply_broker_enroll(&mut next_policy, &mut brokers, enrolled.clone()) {
+                    return (subject, refuse(reason));
+                }
+                store_policy(&mut next, &next_policy, &users);
+                store_brokers(&mut next, &brokers);
+                (subject, Outcome::CommitWith(next, Box::new(PrimaryResponse { broker: Some(enrolled), ..PrimaryResponse::ok() })))
+            }
+            PrimaryRequest::BrokerList => {
+                if let Err(reason) = self.check(&policy, actor, &Action::Approve { class: "policy.show".into() }) {
+                    return (None, refuse(reason));
+                }
+                (None, reply(PrimaryResponse { brokers: Some(load_brokers(keys)), ..PrimaryResponse::ok() }))
+            }
+            PrimaryRequest::BrokerRevoke { machine } => {
+                let subject = Some(format!("revoke broker {machine}"));
+                if let Err(reason) = self.check(&policy, actor, &Action::Approve { class: "policy.narrow".into() }) {
+                    return (subject, refuse(reason));
+                }
+                let mut brokers = load_brokers(keys);
+                let Some(entry) = brokers.iter_mut().find(|b| b.machine == machine) else {
+                    return (subject, refuse("not_found"));
+                };
+                let zone_name = entry.zone.clone();
+                entry.revoked = true;
+                let mut next_policy = policy.clone();
+                next_policy.revoke_zone(&zone_name);
+                let mut next = keys.clone();
+                store_brokers(&mut next, &brokers);
+                store_policy(&mut next, &next_policy, &users);
+                (subject, Outcome::Commit(next))
+            }
         }
+    }
+
+    fn prepare_broker_enroll(
+        &self,
+        keys: &HashMap<String, String>,
+        policy: &Policy,
+        actor: &Name,
+        machine: &str,
+        public_key: &str,
+        broker_users: BTreeMap<String, Name>,
+    ) -> std::result::Result<EnrolledBroker, &'static str> {
+        let zone = Name::new(&self.org, Kind::Zone, machine).map_err(|_| "bad_name")?;
+        let broker = Name::new(&self.org, Kind::Broker, machine).map_err(|_| "bad_name")?;
+        if zone == self.zone {
+            return Err("primary_zone");
+        }
+        let normalized_pk = mldsa::normalize_public_key_hex(public_key)?;
+        let fingerprint = mldsa::public_key_fingerprint(&normalized_pk)?;
+        for (os_user, mapped) in &broker_users {
+            if !valid_os_user(os_user)
+                || mapped.org() != &self.org
+                || !mapped.kind().is_actor()
+                || mapped.kind() == Kind::User
+            {
+                return Err("bad_user_map");
+            }
+        }
+        let brokers = load_brokers(keys);
+        if brokers.len() >= MAX_BROKERS {
+            return Err("too_many_brokers");
+        }
+        if let Some(existing) = brokers.iter().find(|b| b.machine == machine) {
+            return Err(if existing.revoked { "broker_revoked" } else { "already_enrolled" });
+        }
+        if let Some(existing_zone) = policy.zone(&zone) {
+            if existing_zone.revoked {
+                return Err("zone_revoked");
+            }
+            if existing_zone.kind != ZoneKind::Machine
+                || existing_zone.profile.is_some()
+                || existing_zone.broker.as_ref() != Some(&broker)
+            {
+                return Err("zone_conflict");
+            }
+        }
+        Ok(EnrolledBroker {
+            machine: machine.to_string(),
+            zone,
+            broker,
+            algorithm: mldsa::ALGORITHM.to_string(),
+            public_key: normalized_pk,
+            fingerprint,
+            users: broker_users,
+            enrolled_at: now_epoch_seconds(),
+            enrolled_by: actor.clone(),
+            revoked: false,
+        })
     }
 
     /// The policy after `change`, as a restart would load it, if `actor` may
@@ -914,7 +1141,7 @@ impl Primary {
     /// decides whether this human may approve this class (`submit`).
     fn rules(&self) -> Vec<ApprovalRule> {
         let humans = format!("{}.human.*", self.org).parse().expect("a human pattern for the org");
-        ["policy.*", "approvals.*", "recovery.*", "device.*"]
+        ["policy.*", "approvals.*", "recovery.*", "device.*", "hosts.*"]
             .into_iter()
             .map(|class| ApprovalRule { class: class.into(), approvers: Clone::clone(&humans), devices: 1 })
             .collect()
@@ -1079,6 +1306,21 @@ impl Primary {
                         store_recovery(&mut next, &stored);
                         notify(&mut next, &human, format!("your recovery codes were replaced, approved with {}; the old ones no longer work", device.id));
                     }
+                    Waiting::BrokerEnroll { mut broker } => {
+                        let mut next_policy = policy.clone();
+                        let mut brokers = load_brokers(keys);
+                        broker.enrolled_at = now;
+                        if let Err(reason) = apply_broker_enroll(&mut next_policy, &mut brokers, broker) {
+                            store_waiting(&mut next, &all);
+                            store_devices(&mut next, &devices);
+                            return (
+                                Some(format!("{who}: approved_but_{reason}")),
+                                Outcome::CommitWith(next, Box::new(PrimaryResponse::error(format!("approved_but_{reason}")))),
+                            );
+                        }
+                        store_policy(&mut next, &next_policy, users);
+                        store_brokers(&mut next, &brokers);
+                    }
                 }
                 "approved".to_string()
             }
@@ -1179,6 +1421,348 @@ impl Primary {
             }
         }
     }
+
+    /// Handles a remote machine broker's ML-DSA-65 signed token request.
+    ///
+    /// Verification order (strict fail-closed):
+    /// 1. Validate wire fields, algorithm (`ml-dsa-65`), and `txn`.
+    /// 2. Look up enrolled broker and confirm it is not revoked.
+    /// 3. Enforce ±30s timestamp skew.
+    /// 4. Verify ML-DSA-65 signature (FIPS 204, context `harar.broker.token.v1`)
+    ///    BEFORE touching the replay cache.
+    /// 5. Check & record `(broker, nonce)` in the replay cache.
+    /// 6. Enforce optional primary-side `enrolled.users` allowlist.
+    /// 7. Evaluate `Policy::decide` in-process for `(actor, zone, via: broker)`.
+    /// 8. Mint standard JWT with `org`, `zone`, `via`, `txn` and record in
+    ///    the hash-chained audit trail (fail-closed if audit fails).
+    pub(crate) async fn handle_broker_token(&self, req: SignedBrokerTokenRequest) -> (u16, PrimaryResponse) {
+        let payload = &req.payload;
+        let zone_str = payload.zone.to_string();
+        let broker_str = payload.broker.to_string();
+        let subject = Some(payload.ask.audience.clone());
+
+        let txn = match &payload.txn {
+            Some(t) if valid_txn(t) => t.clone(),
+            Some(_) => {
+                if let Some(reason) = self.unauth_broker_line(&broker_str, "bad_txn") {
+                    let _ = self.audit_broker(None, None, None, &zone_str, Some(&broker_str), subject.as_deref(), None, reason);
+                }
+                return (400, PrimaryResponse::error("bad_txn"));
+            }
+            None => generate_txn(),
+        };
+
+        // 1. Validate structural fields before touching any state.
+        let invalid = if req.algorithm != mldsa::ALGORITHM {
+            Some("unsupported_algorithm")
+        } else if payload.zone.org() != &self.org || payload.broker.org() != &self.org {
+            Some("foreign_org")
+        } else if payload.zone.kind() != Kind::Zone {
+            Some("bad_zone")
+        } else if payload.broker.kind() != Kind::Broker {
+            Some("bad_broker")
+        } else if !valid_os_user(&payload.os_user) {
+            Some("bad_os_user")
+        } else if !valid_nonce(&payload.nonce) {
+            Some("bad_nonce")
+        } else if payload.ask.act.is_some() {
+            Some("act_not_supported")
+        } else if payload.ask.audience.is_empty()
+            || payload.ask.audience.len() > 512
+            || payload.ask.audience.bytes().any(|b| !b.is_ascii_graphic())
+        {
+            Some("bad_audience")
+        } else if payload.ask.scopes.len() > MAX_BROKER_SCOPES
+            || !payload.ask.scopes.iter().all(|s| harar::model::valid_scope(s))
+        {
+            Some("bad_scope")
+        } else {
+            None
+        };
+        if let Some(reason) = invalid {
+            if let Some(logged) = self.unauth_broker_line(&broker_str, reason) {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    valid_os_user(&payload.os_user).then_some(payload.os_user.as_str()),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    logged,
+                );
+            }
+            return (400, PrimaryResponse::error(reason));
+        }
+
+        // 2. Look up the enrolled broker key (clone out so ML-DSA verify runs unlocked).
+        let enrolled = {
+            let keys = self.keys.lock().await;
+            load_brokers(&keys)
+                .into_iter()
+                .find(|b| b.broker == payload.broker)
+        };
+        let Some(enrolled) = enrolled else {
+            if let Some(logged) = self.unauth_broker_line(&broker_str, "unknown_broker") {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    logged,
+                );
+            }
+            return (401, PrimaryResponse::error("unknown_broker"));
+        };
+        if enrolled.revoked {
+            let _ = self.audit_broker(
+                Some(&txn),
+                Some(&payload.os_user),
+                Some(&payload.actor),
+                &zone_str,
+                Some(&broker_str),
+                subject.as_deref(),
+                None,
+                "broker_revoked",
+            );
+            return (401, PrimaryResponse::error("broker_revoked"));
+        }
+
+        // 3. Enforce ±30s timestamp skew.
+        let now = now_epoch_seconds();
+        if now.abs_diff(payload.ts) > MAX_BROKER_TIMESTAMP_SKEW_SECONDS {
+            if let Some(logged) = self.unauth_broker_line(&broker_str, "timestamp_skew") {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    logged,
+                );
+            }
+            return (401, PrimaryResponse::error("timestamp_skew"));
+        }
+
+        // 4. Verify post-quantum ML-DSA-65 signature BEFORE touching replay cache.
+        let canonical = payload.canonical_bytes();
+        if !mldsa::verify_signature(&enrolled.public_key, &canonical, BROKER_TOKEN_CONTEXT, &req.signature) {
+            if let Some(logged) = self.unauth_broker_line(&broker_str, "invalid_signature") {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    logged,
+                );
+            }
+            return (401, PrimaryResponse::error("invalid_signature"));
+        }
+
+        // 5. Enforce replay nonce cache (only for authenticated requests).
+        if let Err(reason) = self.replay_cache.check_and_record(&broker_str, &payload.nonce, now) {
+            let _ = self.audit_broker(
+                Some(&txn),
+                Some(&payload.os_user),
+                Some(&payload.actor),
+                &zone_str,
+                Some(&broker_str),
+                subject.as_deref(),
+                None,
+                reason,
+            );
+            let status = if reason == "replay_cache_full" { 503 } else { 401 };
+            return (status, PrimaryResponse::error(reason));
+        }
+
+        // 6. Enforce optional primary-side OS user → actor allowlist.
+        if !enrolled.users.is_empty() && enrolled.users.get(&payload.os_user) != Some(&payload.actor) {
+            let _ = self.audit_broker(
+                Some(&txn),
+                Some(&payload.os_user),
+                Some(&payload.actor),
+                &zone_str,
+                Some(&broker_str),
+                subject.as_deref(),
+                None,
+                "unmapped_os_user",
+            );
+            return (403, PrimaryResponse::error("unmapped_os_user"));
+        }
+
+        // 7. Re-check revocation and evaluate `Policy::decide` natively under lock.
+        let action = Action::Token {
+            audience: payload.ask.audience.clone(),
+            scopes: payload.ask.scopes.clone(),
+        };
+        let decision = {
+            let keys = self.keys.lock().await;
+            let still_live = load_brokers(&keys)
+                .into_iter()
+                .any(|b| b.broker == payload.broker && !b.revoked);
+            if !still_live {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    "broker_revoked",
+                );
+                return (401, PrimaryResponse::error("broker_revoked"));
+            }
+            let Ok((policy, _)) = load_policy(&keys) else {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    "policy_unreadable",
+                );
+                return (500, PrimaryResponse::error("policy_unreadable"));
+            };
+            policy.decide(
+                &Request {
+                    actor: &payload.actor,
+                    zone: &payload.zone,
+                    via: Some(&payload.broker),
+                    action: &action,
+                    session: None,
+                },
+                now,
+            )
+        };
+
+        let by_role = match decision {
+            Decision::Allow { by_role } => by_role,
+            Decision::Deny(reason) => {
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    None,
+                    reason.as_str(),
+                );
+                return (403, PrimaryResponse::error(reason.as_str()));
+            }
+        };
+
+        // 8. Mint standard JWT with org, zone, via, txn and fail-closed audit.
+        let mut extra = BTreeMap::new();
+        extra.insert("org".into(), serde_json::Value::String(self.org.to_string()));
+        extra.insert("zone".into(), serde_json::Value::String(zone_str.clone()));
+        extra.insert("via".into(), serde_json::Value::String(broker_str.clone()));
+        extra.insert("txn".into(), serde_json::Value::String(txn.clone()));
+        let identity = IdentityRequest {
+            sub: payload.actor.to_string(),
+            aud: payload.ask.audience.clone(),
+            scopes: payload.ask.scopes.clone(),
+            ttl_seconds: payload.ask.ttl_seconds.unwrap_or(DEFAULT_TOKEN_SECONDS),
+            act: None,
+            extra,
+        };
+        let (token, claims) = match self
+            .issuer
+            .issue(&identity, payload.ask.alg.unwrap_or(Alg::ES256), now)
+        {
+            Ok(issued) => issued,
+            Err(err) => {
+                let reason = format!("token_refused: {err}");
+                let _ = self.audit_broker(
+                    Some(&txn),
+                    Some(&payload.os_user),
+                    Some(&payload.actor),
+                    &zone_str,
+                    Some(&broker_str),
+                    subject.as_deref(),
+                    Some(&by_role),
+                    &reason,
+                );
+                return (400, PrimaryResponse::error(reason));
+            }
+        };
+
+        if let Err(err) = self.audit_broker(
+            Some(&txn),
+            Some(&payload.os_user),
+            Some(&payload.actor),
+            &zone_str,
+            Some(&broker_str),
+            subject.as_deref(),
+            Some(&by_role),
+            "ok",
+        ) {
+            eprintln!("harar: {err:#}");
+            return (500, PrimaryResponse::error("audit_failed"));
+        }
+
+        (
+            200,
+            PrimaryResponse {
+                token: Some(token),
+                claims: Some(claims),
+                ..PrimaryResponse::ok()
+            },
+        )
+    }
+}
+
+fn apply_broker_enroll(
+    policy: &mut Policy,
+    brokers: &mut Vec<EnrolledBroker>,
+    enrolled: EnrolledBroker,
+) -> std::result::Result<(), &'static str> {
+    if brokers.len() >= MAX_BROKERS {
+        return Err("too_many_brokers");
+    }
+    if let Some(existing) = brokers.iter().find(|b| b.machine == enrolled.machine) {
+        return Err(if existing.revoked { "broker_revoked" } else { "already_enrolled" });
+    }
+    match policy.zone(&enrolled.zone) {
+        Some(existing_zone) => {
+            if existing_zone.revoked {
+                return Err("zone_revoked");
+            }
+            if existing_zone.kind != ZoneKind::Machine
+                || existing_zone.profile.is_some()
+                || existing_zone.broker.as_ref() != Some(&enrolled.broker)
+            {
+                return Err("zone_conflict");
+            }
+        }
+        None => {
+            policy
+                .add_zone(Zone {
+                    name: enrolled.zone.clone(),
+                    kind: ZoneKind::Machine,
+                    parent: None,
+                    broker: Some(enrolled.broker.clone()),
+                    profile: None,
+                    created_at: enrolled.enrolled_at,
+                    expires_at: None,
+                    revoked: false,
+                })
+                .map_err(|err| err.as_str())?;
+        }
+    }
+    brokers.push(enrolled);
+    Ok(())
 }
 
 fn op_name(request: &PrimaryRequest) -> &'static str {
@@ -1209,6 +1793,9 @@ fn op_name(request: &PrimaryRequest) -> &'static str {
         PrimaryRequest::SignPubkey { .. } => "sign_pubkey",
         PrimaryRequest::SignList => "sign_list",
         PrimaryRequest::Sign { .. } => "sign",
+        PrimaryRequest::BrokerEnroll { .. } => "broker_enroll",
+        PrimaryRequest::BrokerList => "broker_list",
+        PrimaryRequest::BrokerRevoke { .. } => "broker_revoke",
     }
 }
 
@@ -1297,6 +1884,7 @@ async fn open(config: &Serve) -> Result<Primary> {
         oidc::es256_key_from_bytes(bytes).map_err(|err| anyhow!("{err}"))
     })?;
     check_audit_log(&config.audit_log)?;
+    let audit_chain = AuditChain::open(&config.audit_log);
     let primary = Primary {
         org: org.clone(),
         zone: zone.clone(),
@@ -1305,8 +1893,11 @@ async fn open(config: &Serve) -> Result<Primary> {
         storage,
         issuer: oidc::Issuer::new(config.issuer.clone(), es256, signing),
         audit_log: config.audit_log.clone(),
+        audit_chain,
         user_exists: crate::common::user_exists,
         unknown_lines: Default::default(),
+        replay_cache: ReplayCache::default(),
+        unauth_broker_lines: Default::default(),
     };
     match keys.get(POLICY_KEY) {
         Some(_) => {
@@ -1417,44 +2008,31 @@ fn load_or_create_key<K>(
     }
 }
 
-fn bind_socket(path: &Path) -> Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    }
-    match fs::symlink_metadata(path) {
-        // Only a socket nothing answers on is stale; one that is busy or
-        // unreadable may still be a live primary's.
-        Ok(metadata) if metadata.file_type().is_socket() => match std::os::unix::net::UnixStream::connect(path) {
-            Ok(_) => return Err(anyhow!("another harar is serving on {}", path.display())),
-            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
-                fs::remove_file(path).with_context(|| format!("remove the stale {}", path.display()))?
-            }
-            Err(err) => return Err(anyhow!("can't tell whether {} is in use ({err}); remove it if no harar is running", path.display())),
-        },
-        Ok(_) => return Err(anyhow!("{} exists and is not a socket", path.display())),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
-    }
-    let listener = UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
-    // Anyone on this machine may connect; the kernel says who they are, and
-    // OS users the policy doesn't map get nothing.
-    fs::set_permissions(path, fs::Permissions::from_mode(0o666)).with_context(|| format!("chmod {}", path.display()))?;
-    Ok(listener)
-}
-
 pub async fn run(config: Serve) -> Result<()> {
     crate::agent::disable_core_dumps()?;
+    // Validate --broker-listen before locking/opening state so an unspecified
+    // address (0.0.0.0 / ::) is refused immediately.
+    let broker_addr = config
+        .broker_listen
+        .as_deref()
+        .map(parse_broker_listen)
+        .transpose()?;
     let state_dir = config.state_path.parent().ok_or_else(|| anyhow!("the state path has no parent folder"))?;
     ensure_private_dir(state_dir, "state")?;
     // Held until the process exits: one primary per state folder.
     let _lock = crate::common::lock_exclusive(&state_dir.join("primary.lock")).context("another harar primary is using this state folder")?;
     let primary = Arc::new(open(&config).await?);
-    let listener = bind_socket(&config.socket)?;
+    let listener = bind_unix_socket(&config.socket)?;
     eprintln!("harar primary for {} in {} on {}", primary.org, primary.zone, config.socket.display());
     if let Some(address) = &config.public_listen {
         let public = TcpListener::bind(address).await.with_context(|| format!("bind the public listener {address}"))?;
         eprintln!("harar serving discovery and JWKS on {address} as {}", primary.issuer.url());
         tokio::spawn(serve_public(public, Arc::clone(&primary), PUBLIC_LIMITS));
+    }
+    if let Some(addr) = broker_addr {
+        let broker_tcp = TcpListener::bind(addr).await.with_context(|| format!("bind the broker listener {addr}"))?;
+        eprintln!("harar serving remote machine brokers on {addr}");
+        tokio::spawn(serve_broker(broker_tcp, Arc::clone(&primary), BROKER_LIMITS));
     }
     let slots = Arc::new(tokio::sync::Semaphore::new(LOCAL_LIMITS.connections));
     let per_uid = Arc::new(PerUid::default());
@@ -1559,6 +2137,141 @@ struct Limits {
 }
 
 const PUBLIC_LIMITS: Limits = Limits { connections: 256, exchange: Duration::from_secs(10) };
+const BROKER_LIMITS: Limits = Limits { connections: 128, exchange: Duration::from_secs(10) };
+const MAX_HTTP_HEAD_BYTES: usize = 8 * 1024;
+const BROKER_TOKEN_PATH: &str = "/v1/broker/token";
+const BROKER_HEALTH_PATH: &str = "/healthz";
+
+async fn serve_broker(listener: TcpListener, primary: Arc<Primary>, limits: Limits) {
+    let slots = Arc::new(tokio::sync::Semaphore::new(limits.connections));
+    loop {
+        let slot = Arc::clone(&slots).acquire_owned().await.expect("the semaphore is never closed");
+        let mut stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(err) => {
+                eprintln!("harar broker listener: accept failed: {err}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let primary = Arc::clone(&primary);
+        tokio::spawn(async move {
+            let _slot = slot;
+            let exchange = async {
+                let (status, body) = match read_http_with_body(&mut stream, MAX_BROKER_BODY_BYTES).await {
+                    Ok((request, body)) => match (request.method.as_str(), request.path.as_str()) {
+                        ("GET", BROKER_HEALTH_PATH) => (
+                            200,
+                            serde_json::to_value(PrimaryResponse {
+                                version: Some(VERSION.into()),
+                                ..PrimaryResponse::ok()
+                            })
+                            .unwrap(),
+                        ),
+                        ("POST", BROKER_TOKEN_PATH) => match serde_json::from_slice::<SignedBrokerTokenRequest>(&body) {
+                            Ok(signed) => {
+                                let (status, reply) = primary.handle_broker_token(signed).await;
+                                (status, serde_json::to_value(reply).unwrap())
+                            }
+                            Err(_) => (400, serde_json::to_value(PrimaryResponse::error("bad_request")).unwrap()),
+                        },
+                        (_, BROKER_HEALTH_PATH) | (_, BROKER_TOKEN_PATH) => {
+                            (405, serde_json::to_value(PrimaryResponse::error("method_not_allowed")).unwrap())
+                        }
+                        _ => (404, serde_json::to_value(PrimaryResponse::error("not_found")).unwrap()),
+                    },
+                    Err(HttpReadError::TooLarge) => {
+                        (413, serde_json::to_value(PrimaryResponse::error("body_too_large")).unwrap())
+                    }
+                    Err(HttpReadError::BadRequest) => {
+                        (400, serde_json::to_value(PrimaryResponse::error("bad_request")).unwrap())
+                    }
+                };
+                write_http_json(&mut stream, status, body).await
+            };
+            if let Ok(Err(err)) = tokio::time::timeout(limits.exchange, exchange).await {
+                eprintln!("harar broker listener error: {err:#}");
+            }
+        });
+    }
+}
+
+enum HttpReadError {
+    BadRequest,
+    TooLarge,
+}
+
+async fn read_http_with_body(
+    stream: &mut (impl AsyncRead + Unpin),
+    max_body: usize,
+) -> std::result::Result<(HttpRequest, Vec<u8>), HttpReadError> {
+    let mut buf = Vec::new();
+    let mut chunk = [0_u8; 2048];
+    let head_end = loop {
+        if buf.len() > MAX_HTTP_HEAD_BYTES {
+            return Err(HttpReadError::BadRequest);
+        }
+        let read = stream.read(&mut chunk).await.map_err(|_| HttpReadError::BadRequest)?;
+        if read == 0 {
+            return Err(HttpReadError::BadRequest);
+        }
+        let from = buf.len().saturating_sub(3);
+        buf.extend_from_slice(&chunk[..read]);
+        if let Some(pos) = buf[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            break from + pos + 4;
+        }
+    };
+    let head_bytes = &buf[..head_end];
+    let head_text = std::str::from_utf8(head_bytes).map_err(|_| HttpReadError::BadRequest)?;
+    let request = parse_http_request(head_bytes).map_err(|_| HttpReadError::BadRequest)?;
+
+    let mut content_length: Option<usize> = None;
+    for line in head_text.lines().skip(1) {
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(HttpReadError::BadRequest);
+        };
+        let name_lower = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name_lower == "transfer-encoding" {
+            // Refuse chunked/ambiguous framing; broker clients always send exact Content-Length.
+            return Err(HttpReadError::BadRequest);
+        }
+        if name_lower == "content-length" {
+            let parsed: usize = value.parse().map_err(|_| HttpReadError::BadRequest)?;
+            if let Some(prev) = content_length
+                && prev != parsed
+            {
+                return Err(HttpReadError::BadRequest);
+            }
+            content_length = Some(parsed);
+        }
+    }
+
+    let len = content_length.unwrap_or(0);
+    if len > max_body {
+        return Err(HttpReadError::TooLarge);
+    }
+    let mut body = Vec::with_capacity(len);
+    let already = &buf[head_end..];
+    if already.len() > len {
+        body.extend_from_slice(&already[..len]);
+    } else {
+        body.extend_from_slice(already);
+        let remaining = len - body.len();
+        if remaining > 0 {
+            let start = body.len();
+            body.resize(len, 0);
+            stream
+                .read_exact(&mut body[start..])
+                .await
+                .map_err(|_| HttpReadError::BadRequest)?;
+        }
+    }
+    Ok((request, body))
+}
 
 fn public_reply(primary: &Primary, request: &HttpRequest) -> Option<(u16, serde_json::Value)> {
     let body = match request.path.as_str() {
@@ -1636,8 +2349,13 @@ async fn write_http_json(stream: &mut (impl AsyncWrite + Unpin), status: u16, bo
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let response = format!(

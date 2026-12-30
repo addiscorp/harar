@@ -312,7 +312,53 @@ impl VaultClient {
 
     /// What `actor` (default: you) would be allowed, without doing it.
     pub async fn decide(&self, actor: Option<model::Name>, action: model::Action) -> Result<String, VaultClientError> {
-        self.ask(&PrimaryRequest::Decide { actor, action }).await?.decision.ok_or_else(|| VaultClientError::InvalidResponse("no decision".into()))
+        self.decide_in_zone(actor, None, action).await
+    }
+
+    /// What `actor` (default: you) in `zone` (default: this primary's machine
+    /// zone) would be allowed, without doing it.
+    pub async fn decide_in_zone(
+        &self,
+        actor: Option<model::Name>,
+        zone: Option<model::Name>,
+        action: model::Action,
+    ) -> Result<String, VaultClientError> {
+        self.ask(&PrimaryRequest::Decide { actor, zone, action })
+            .await?
+            .decision
+            .ok_or_else(|| VaultClientError::InvalidResponse("no decision".into()))
+    }
+
+    /// Enrolls a remote machine broker pinned to its ML-DSA-65 public key.
+    /// Returns the enrolled broker metadata, or a pending approval request once
+    /// approver devices exist.
+    pub async fn broker_enroll(
+        &self,
+        machine: &str,
+        public_key: &str,
+        users: std::collections::BTreeMap<String, model::Name>,
+    ) -> Result<EnrolledBrokerResult, VaultClientError> {
+        let response = self
+            .ask(&PrimaryRequest::BrokerEnroll {
+                machine: machine.into(),
+                public_key: public_key.into(),
+                users,
+            })
+            .await?;
+        Ok(EnrolledBrokerResult {
+            broker: response.broker,
+            pending: response.pending,
+        })
+    }
+
+    /// Lists enrolled remote machine brokers at the primary.
+    pub async fn broker_list(&self) -> Result<Vec<primary::EnrolledBroker>, VaultClientError> {
+        Ok(self.ask(&PrimaryRequest::BrokerList).await?.brokers.unwrap_or_default())
+    }
+
+    /// Revokes an enrolled remote machine broker and its machine zone at once.
+    pub async fn broker_revoke(&self, machine: &str) -> Result<(), VaultClientError> {
+        self.ask(&PrimaryRequest::BrokerRevoke { machine: machine.into() }).await.map(drop)
     }
 
     /// Generates a new ML-DSA-65 (FIPS 204) signing key inside `harar agent`.
@@ -394,6 +440,15 @@ impl Secrets<'_> {
         }
         Ok(values)
     }
+}
+
+/// What `broker_enroll` did.
+#[derive(Debug)]
+pub struct EnrolledBrokerResult {
+    /// Enrolled at once.
+    pub broker: Option<primary::EnrolledBroker>,
+    /// Or waiting for a human to approve (`hosts.enroll`).
+    pub pending: Option<primary::Pending>,
 }
 
 /// What `add_device` did.

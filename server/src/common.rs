@@ -7,10 +7,10 @@ use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncReadExt;
-use tokio::net::UnixStream;
+use tokio::net::{UnixListener, UnixStream};
 
 /// Requests larger than this are not read.
 pub(crate) const MAX_REQUEST_BYTES: usize = 64 * 1024;
@@ -97,6 +97,31 @@ pub(crate) fn lock_exclusive(path: &Path) -> Result<fs::File> {
         return Err(anyhow!("{} is locked: {}", path.display(), std::io::Error::last_os_error()));
     }
     Ok(file)
+}
+
+/// Binds a shared Unix socket (`0666`) after verifying no live process is
+/// already listening on it and refusing non-socket paths.
+pub(crate) fn bind_unix_socket(path: &Path) -> Result<UnixListener> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_socket() => match std::os::unix::net::UnixStream::connect(path) {
+            Ok(_) => return Err(anyhow!("another harar is serving on {}", path.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                fs::remove_file(path).with_context(|| format!("remove the stale {}", path.display()))?
+            }
+            Err(err) => return Err(anyhow!("can't tell whether {} is in use ({err}); remove it if no harar is running", path.display())),
+        },
+        Ok(_) => return Err(anyhow!("{} exists and is not a socket", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("stat {}", path.display())),
+    }
+    let listener = UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o666)).with_context(|| format!("chmod {}", path.display()))?;
+    Ok(listener)
 }
 
 /// Reads one JSON request. Clients don't always half-close the socket, so a

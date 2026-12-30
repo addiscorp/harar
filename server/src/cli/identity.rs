@@ -2,12 +2,14 @@
 //! rules it decides by (architecture, §3–4).
 
 use crate::cli::{SocketArgs, print_json};
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use clap::{Args, Subcommand};
 use harar::VaultClient;
 use harar::model::{Action, Binding, Name, NamePattern, Permission, Profile, Role, Verb, Zone, ZoneKind, ZoneMatch};
 use harar::oidc::{Alg, TokenAsk};
 use harar::primary::PolicyChange;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// Get an identity token for this process's actor.
 ///
@@ -59,10 +61,12 @@ pub struct PolicyCmd {
 #[derive(Debug, Subcommand)]
 enum PolicyAction {
     Show,
-    /// What ACTOR (default: you) would be allowed, without doing it.
+    /// What ACTOR (default: you) in ZONE (default: primary's machine zone) would be allowed, without doing it.
     Test {
         #[arg(long)]
         actor: Option<Name>,
+        #[arg(long)]
+        zone: Option<Name>,
         #[command(flatten)]
         action: OneAction,
     },
@@ -74,6 +78,8 @@ enum PolicyAction {
     Unbind(BindArgs),
     #[command(subcommand)]
     Zone(ZoneAction),
+    #[command(subcommand)]
+    Broker(BrokerAction),
     #[command(subcommand)]
     Profile(ProfileAction),
     #[command(subcommand)]
@@ -151,6 +157,28 @@ enum ZoneAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum BrokerAction {
+    /// Enroll a remote machine broker pinned to its ML-DSA-65 public key.
+    Enroll {
+        /// Machine short name, e.g. `imac`.
+        machine: String,
+        /// 3904-char hex ML-DSA-65 public key (mutually exclusive with --public-key-file).
+        #[arg(long, conflicts_with = "public_key_file", required_unless_present = "public_key_file")]
+        public_key: Option<String>,
+        /// Read the ML-DSA-65 public key (hex or JSON from `harar broker keygen`) from a file.
+        #[arg(long)]
+        public_key_file: Option<PathBuf>,
+        /// Optional primary-side OS user → actor allowlist entries (`USER=ACTOR`, may repeat).
+        #[arg(long = "map", value_name = "USER=ACTOR")]
+        maps: Vec<String>,
+    },
+    /// List enrolled remote machine brokers.
+    List,
+    /// Revoke an enrolled remote machine broker and its machine zone at once.
+    Revoke { machine: String },
+}
+
+#[derive(Debug, Subcommand)]
 enum ProfileAction {
     /// What kind of zone a broker may launch, and for how long.
     Set {
@@ -206,9 +234,40 @@ pub async fn policy(cmd: PolicyCmd) -> Result<()> {
     let client = VaultClient::from_socket_path(cmd.socket.socket);
     let change = match cmd.action {
         PolicyAction::Show => return print_json(&client.policy_show().await?),
-        PolicyAction::Test { actor, action } => {
-            let decision = client.decide(actor, one_action(action)?).await?;
+        PolicyAction::Test { actor, zone, action } => {
+            let decision = client.decide_in_zone(actor, zone, one_action(action)?).await?;
             return print_json(&serde_json::json!({ "decision": decision }));
+        }
+        PolicyAction::Broker(BrokerAction::Enroll { machine, public_key, public_key_file, maps }) => {
+            let pk = match (public_key, public_key_file) {
+                (Some(pk), None) => pk,
+                (None, Some(path)) => read_public_key_file(&path)?,
+                _ => unreachable!("clap enforces exactly one of --public-key or --public-key-file"),
+            };
+            let mut users = BTreeMap::new();
+            for spec in &maps {
+                let (user, actor) = crate::broker::parse_user_map_entry(spec)?;
+                users.insert(user, actor);
+            }
+            let enrolled = client.broker_enroll(&machine, &pk, users).await?;
+            return match (enrolled.broker, enrolled.pending) {
+                (Some(broker), _) => print_json(&serde_json::json!({ "ok": true, "broker": broker })),
+                (None, Some(pending)) => print_json(&serde_json::json!({
+                    "ok": true,
+                    "waiting": pending.request.id,
+                    "description": pending.description,
+                    "expires_at": pending.request.expires_at,
+                })),
+                (None, None) => Err(anyhow!("the primary enrolled nothing")),
+            };
+        }
+        PolicyAction::Broker(BrokerAction::List) => {
+            let brokers = client.broker_list().await?;
+            return print_json(&serde_json::json!({ "ok": true, "brokers": brokers }));
+        }
+        PolicyAction::Broker(BrokerAction::Revoke { machine }) => {
+            client.broker_revoke(&machine).await?;
+            return print_json(&serde_json::json!({ "ok": true, "revoked": machine }));
         }
         PolicyAction::Role(RoleAction::Set { name, read, write, token, launch, approve, send }) => {
             let plain = |verb, resources: Vec<String>| resources.into_iter().map(move |resource| Permission { verb, resource, scopes: vec![] });
@@ -246,6 +305,21 @@ pub async fn policy(cmd: PolicyCmd) -> Result<()> {
             "expires_at": pending.request.expires_at,
         })),
     }
+}
+
+fn read_public_key_file(path: &PathBuf) -> Result<String> {
+    let raw = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') {
+        let parsed: serde_json::Value =
+            serde_json::from_str(trimmed).with_context(|| format!("parse {}", path.display()))?;
+        return parsed
+            .get("public_key")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .ok_or_else(|| anyhow!("{} has no \"public_key\" string", path.display()));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub(crate) fn parse_duration(value: &str) -> Result<u64> {

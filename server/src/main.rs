@@ -1,4 +1,6 @@
 mod agent;
+mod audit;
+mod broker;
 mod cli;
 mod common;
 mod dotenv;

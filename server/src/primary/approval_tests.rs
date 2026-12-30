@@ -29,8 +29,11 @@ async fn primary(dir: &Path) -> Primary {
         storage: Storage::File { path: dir.join("keys.age"), recipient: identity.to_public() },
         issuer: oidc::Issuer::new("https://account.addis.gg", oidc::generate_es256_key(), harar::generate_signing_key()),
         audit_log: dir.join("audit.log"),
+        audit_chain: AuditChain::default(),
         user_exists: |user| !user.starts_with("ghost"),
         unknown_lines: Default::default(),
+        replay_cache: ReplayCache::default(),
+        unauth_broker_lines: Default::default(),
     };
     let org: Org = ORG.parse().unwrap();
     let (policy, users) = first_policy(&org, &primary.zone, &primary.broker, &name("gg.addis.human.sami"), "sami", now_epoch_seconds()).unwrap();
@@ -656,4 +659,48 @@ async fn a_recovered_device_cant_deny_its_own_removal_and_removals_never_crowd_o
     }
     assert_eq!(ask(&primary, "sami", signed(&revoke, &first, &owner, Decision::Approve)).await.decision.as_deref(), Some("approved"));
     assert!(load_devices(&*primary.keys.lock().await).iter().any(|d| d.id == stolen && d.revoked));
+}
+
+#[tokio::test]
+async fn enrolling_a_remote_broker_waits_for_human_approval_once_devices_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = primary(dir.path()).await;
+    let owner = key();
+    let device_id = first_device(&primary, "sami", &owner).await;
+
+    let imac_seed = crate::mldsa::generate_seed();
+    let imac_pk = crate::mldsa::public_key_hex(&imac_seed);
+    let resp = ask(
+        &primary,
+        "sami",
+        PrimaryRequest::BrokerEnroll {
+            machine: "imac".into(),
+            public_key: imac_pk.clone(),
+            users: BTreeMap::new(),
+        },
+    )
+    .await;
+    assert!(resp.ok);
+    let pending = resp.pending.expect("broker enrollment waits once a device exists");
+    assert_eq!(pending.request.class, "hosts.enroll");
+    assert!(ask(&primary, "sami", PrimaryRequest::BrokerList).await.brokers.unwrap().is_empty());
+
+    // Approving with the human's device enrolls the broker and creates its zone.
+    assert_eq!(
+        ask(&primary, "sami", signed(&pending, &device_id, &owner, Decision::Approve))
+            .await
+            .decision
+            .as_deref(),
+        Some("approved")
+    );
+    let brokers = ask(&primary, "sami", PrimaryRequest::BrokerList).await.brokers.unwrap();
+    assert_eq!(brokers.len(), 1);
+    assert_eq!(brokers[0].public_key, imac_pk);
+    assert!(!brokers[0].revoked);
+
+    // Revoking the broker is a narrowing: it takes effect immediately without waiting.
+    let revoked = ask(&primary, "sami", PrimaryRequest::BrokerRevoke { machine: "imac".into() }).await;
+    assert!(revoked.ok && revoked.pending.is_none());
+    let brokers = ask(&primary, "sami", PrimaryRequest::BrokerList).await.brokers.unwrap();
+    assert!(brokers[0].revoked);
 }

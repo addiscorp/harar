@@ -33,10 +33,12 @@ pub enum PrimaryRequest {
     PolicyShow,
     PolicyChange { change: PolicyChange },
     /// A dry run of the request rule: would `actor` (the caller if absent),
-    /// in this primary's machine zone, be allowed `action`?
+    /// in `zone` (this primary's machine zone if absent), be allowed `action`?
     Decide {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<Name>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        zone: Option<Name>,
         action: Action,
     },
     /// The requests waiting for a person, and the approver devices.
@@ -92,6 +94,120 @@ pub enum PrimaryRequest {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         context_b64: String,
     },
+    /// Enroll a remote machine broker pinned to its ML-DSA-65 public key
+    /// (1952 bytes / 3904-char lowercase hex). Atomically registers the
+    /// machine zone `<org>.zone.<machine>` with broker `<org>.broker.<machine>`.
+    /// Allowed by `approve hosts.enroll` (reserved class).
+    BrokerEnroll {
+        machine: String,
+        public_key: String,
+        /// Optional primary-side OS user → actor allowlist for this machine.
+        /// When non-empty, only listed `(os_user, actor)` pairs are accepted.
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        users: BTreeMap<String, Name>,
+    },
+    /// List enrolled remote machine brokers. Allowed by `approve policy.show`.
+    BrokerList,
+    /// Revoke an enrolled remote machine broker and its machine zone at once
+    /// (narrowing; never waits). Allowed by `approve policy.narrow`.
+    BrokerRevoke { machine: String },
+}
+
+/// FIPS 204 domain-separation context for signed remote machine broker token requests.
+pub const BROKER_TOKEN_CONTEXT: &[u8] = b"harar.broker.token.v1";
+
+/// Maximum clock skew (±30s) accepted on signed remote machine broker requests.
+pub const MAX_BROKER_TIMESTAMP_SKEW_SECONDS: u64 = 30;
+
+/// An enrolled remote machine broker pinned to its post-quantum ML-DSA-65 public key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnrolledBroker {
+    pub machine: String,
+    pub zone: Name,
+    pub broker: Name,
+    pub algorithm: String,
+    /// Lowercase-hex encoded 1952-byte ML-DSA-65 public key (3904 hex chars).
+    pub public_key: String,
+    /// Human-verifiable 32-bit SHA-256 fingerprint (`XXXX-XXXX`).
+    pub fingerprint: String,
+    /// Optional primary-side OS user → actor allowlist for this machine.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub users: BTreeMap<String, Name>,
+    pub enrolled_at: u64,
+    pub enrolled_by: Name,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+/// A token request attested by an enrolled remote machine broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerTokenPayload {
+    pub zone: Name,
+    pub broker: Name,
+    pub os_user: String,
+    pub actor: Name,
+    pub ask: TokenAsk,
+    pub ts: u64,
+    pub nonce: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub txn: Option<String>,
+}
+
+impl BrokerTokenPayload {
+    /// Deterministic, length-prefixed binary encoding covered by the remote
+    /// machine broker's ML-DSA-65 signature (with FIPS 204 context
+    /// `BROKER_TOKEN_CONTEXT`).
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            let bytes = s.as_bytes();
+            out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            out.extend_from_slice(bytes);
+        }
+        let mut out = Vec::with_capacity(256);
+        out.push(0x01);
+        push_str(&mut out, self.zone.org().as_str());
+        push_str(&mut out, &self.zone.to_string());
+        push_str(&mut out, &self.broker.to_string());
+        push_str(&mut out, &self.os_user);
+        push_str(&mut out, &self.actor.to_string());
+        push_str(&mut out, &self.ask.audience);
+        out.extend_from_slice(&(self.ask.scopes.len() as u32).to_be_bytes());
+        for scope in &self.ask.scopes {
+            push_str(&mut out, scope);
+        }
+        match self.ask.ttl_seconds {
+            None => out.push(0),
+            Some(ttl) => {
+                out.push(1);
+                out.extend_from_slice(&ttl.to_be_bytes());
+            }
+        }
+        match self.ask.alg {
+            None => out.push(0),
+            Some(crate::oidc::Alg::ES256) => out.push(1),
+            Some(crate::oidc::Alg::EdDSA) => out.push(2),
+        }
+        out.extend_from_slice(&self.ts.to_be_bytes());
+        push_str(&mut out, &self.nonce);
+        match &self.txn {
+            None => out.push(0),
+            Some(txn) => {
+                out.push(1);
+                push_str(&mut out, txn);
+            }
+        }
+        out
+    }
+}
+
+/// A remote machine broker token request signed with ML-DSA-65.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedBrokerTokenRequest {
+    pub payload: BrokerTokenPayload,
+    /// Always `"ml-dsa-65"`.
+    pub algorithm: String,
+    /// Lowercase-hex encoded 3309-byte ML-DSA-65 signature (6618 hex chars).
+    pub signature: String,
 }
 
 /// Public metadata of an ML-DSA-65 signing key held by `harar agent` (never its
@@ -133,6 +249,8 @@ pub enum Waiting {
     RecoveryCodes { human: crate::model::Name },
     /// Revoke `human`'s approver device `id`.
     RemoveDevice { id: String, human: crate::model::Name },
+    /// Enroll a remote machine broker pinned to its ML-DSA-65 public key.
+    BrokerEnroll { broker: EnrolledBroker },
 }
 
 /// SHA-256 (hex) of exactly what a waiting request would do: its
@@ -252,6 +370,12 @@ pub struct PrimaryResponse {
     /// For `sign`: the deterministic ML-DSA-65 signature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<SignatureReply>,
+    /// For `broker_enroll`: the enrolled broker metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broker: Option<EnrolledBroker>,
+    /// For `broker_list`: every enrolled remote machine broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brokers: Option<Vec<EnrolledBroker>>,
 }
 
 /// Something a person should know about their own account, kept a week.
@@ -323,5 +447,47 @@ mod tests {
         );
         let parsed: PrimaryRequest = serde_json::from_str(r#"{"op":"sign","name":"gild-root","message_b64":"aGVsbG8="}"#).unwrap();
         assert_eq!(parsed, sign);
+    }
+
+    #[test]
+    fn broker_token_payload_canonical_bytes_are_unambiguous() {
+        let base = BrokerTokenPayload {
+            zone: "com.addisresearch.zone.imac".parse().unwrap(),
+            broker: "com.addisresearch.broker.imac".parse().unwrap(),
+            os_user: "agent-dalia".into(),
+            actor: "com.addisresearch.agent.dalia".parse().unwrap(),
+            ask: TokenAsk {
+                audience: "https://git.addisresearch.com".into(),
+                scopes: vec!["git:push".into()],
+                ttl_seconds: Some(300),
+                act: None,
+                alg: Some(crate::oidc::Alg::ES256),
+            },
+            ts: 1_800_000_000,
+            nonce: "0123456789abcdef0123456789abcdef".into(),
+            txn: Some("01jbx4k2000000000000000000".into()),
+        };
+        let bytes = base.canonical_bytes();
+        // Same payload produces identical bytes.
+        assert_eq!(bytes, base.canonical_bytes());
+        // Mutating any field changes the canonical encoding.
+        let mut diff_user = base.clone();
+        diff_user.os_user = "agent-khalid".into();
+        assert_ne!(bytes, diff_user.canonical_bytes());
+        let mut diff_scope = base.clone();
+        diff_scope.ask.scopes = vec!["git:push".into(), "git:admin".into()];
+        assert_ne!(bytes, diff_scope.canonical_bytes());
+        let mut diff_alg = base.clone();
+        diff_alg.ask.alg = Some(crate::oidc::Alg::EdDSA);
+        assert_ne!(bytes, diff_alg.canonical_bytes());
+        let mut diff_txn = base.clone();
+        diff_txn.txn = None;
+        assert_ne!(bytes, diff_txn.canonical_bytes());
+        // Scope boundary smuggling cannot collide: ["ab", "c"] != ["a", "bc"].
+        let mut s1 = base.clone();
+        s1.ask.scopes = vec!["ab".into(), "c".into()];
+        let mut s2 = base;
+        s2.ask.scopes = vec!["a".into(), "bc".into()];
+        assert_ne!(s1.canonical_bytes(), s2.canonical_bytes());
     }
 }

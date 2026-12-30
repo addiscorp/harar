@@ -37,9 +37,12 @@ async fn with_identity(dir: &Path, identity: &age::x25519::Identity) -> Primary 
         storage: Storage::File { path, recipient: identity.to_public() },
         issuer: oidc::Issuer::new("https://account.addis.gg", oidc::generate_es256_key(), harar::generate_signing_key()),
         audit_log: dir.join("audit.log"),
+        audit_chain: AuditChain::open(&dir.join("audit.log")),
         // Every user exists here except the ghosts.
         user_exists: |user| !user.starts_with("ghost"),
         unknown_lines: Default::default(),
+        replay_cache: ReplayCache::default(),
+        unauth_broker_lines: Default::default(),
     }
 }
 
@@ -152,7 +155,7 @@ async fn the_primarys_own_entries_are_never_secrets() {
         assert_eq!(refused(&ask(&primary, "sami", PrimaryRequest::Delete { key: key.into() }).await), "reserved_key", "{key}");
     }
     assert!(ask(&primary, "sami", PrimaryRequest::List).await.keys.unwrap().is_empty(), "nor listed");
-    let decide = PrimaryRequest::Decide { actor: None, action: Action::Read { path: POLICY_KEY.into() } };
+    let decide = PrimaryRequest::Decide { actor: None, zone: None, action: Action::Read { path: POLICY_KEY.into() } };
     assert_eq!(ask(&primary, "sami", decide).await.decision.as_deref(), Some("reserved_key"), "a dry run agrees with the real thing");
 }
 
@@ -292,7 +295,7 @@ async fn a_dry_run_says_what_would_happen() {
     let dir = tempfile::tempdir().unwrap();
     let (primary, _) = primary(dir.path()).await;
     add_site(&primary).await;
-    let decide = |actor: Option<&str>, path: &str| PrimaryRequest::Decide { actor: actor.map(name), action: Action::Read { path: path.into() } };
+    let decide = |actor: Option<&str>, path: &str| PrimaryRequest::Decide { actor: actor.map(name), zone: None, action: Action::Read { path: path.into() } };
     assert_eq!(ask(&primary, "sami", decide(Some("gg.addis.service.site"), "prod/site/X")).await.decision.as_deref(), Some("allow by gg.addis.role.site"));
     assert_eq!(ask(&primary, "sami", decide(Some("gg.addis.service.site"), "prod/other/X")).await.decision.as_deref(), Some("no_binding"));
     assert_eq!(refused(&ask(&primary, "site", decide(None, "prod/site/X")).await), "no_binding", "only those who may see the policy");
@@ -520,4 +523,426 @@ async fn only_a_caller_allowed_actors_may_touch_the_registry() {
     assert_eq!(refused(&ask(&primary, "mallory", actor_add("gg.addis.agent.ava")).await), "unknown_caller");
     // The registry is the primary's own entry, never a secret anyone reads.
     assert_eq!(refused(&ask(&primary, "sami", PrimaryRequest::Get { key: ACTORS_KEY.into() }).await), "reserved_key");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn signed_broker_request(
+    seed: &[u8; crate::mldsa::SEED_BYTES],
+    zone: &str,
+    broker: &str,
+    os_user: &str,
+    actor: &str,
+    audience: &str,
+    scopes: &[&str],
+    ts: u64,
+    nonce: String,
+    alg: Option<Alg>,
+) -> SignedBrokerTokenRequest {
+    let payload = harar::primary::BrokerTokenPayload {
+        zone: name(zone),
+        broker: name(broker),
+        os_user: os_user.into(),
+        actor: name(actor),
+        ask: TokenAsk {
+            audience: audience.into(),
+            scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
+            ttl_seconds: None,
+            act: None,
+            alg,
+        },
+        ts,
+        nonce,
+        txn: Some(crate::broker::generate_txn()),
+    };
+    let canonical = payload.canonical_bytes();
+    let signature = crate::mldsa::sign_deterministic(seed, &canonical, BROKER_TOKEN_CONTEXT).unwrap();
+    SignedBrokerTokenRequest {
+        payload,
+        algorithm: crate::mldsa::ALGORITHM.into(),
+        signature,
+    }
+}
+
+#[tokio::test]
+async fn broker_enrollment_and_ml_dsa_verification_mints_zone_scoped_jwt_and_audits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (primary, _) = primary(dir.path()).await;
+
+    // Generate an ML-DSA-65 machine keypair for `imac` and enroll it.
+    let imac_seed = crate::mldsa::generate_seed();
+    let imac_pk = crate::mldsa::public_key_hex(&imac_seed);
+    let enrolled = ask(
+        &primary,
+        "sami",
+        PrimaryRequest::BrokerEnroll {
+            machine: "imac".into(),
+            public_key: imac_pk.clone(),
+            users: BTreeMap::new(),
+        },
+    )
+    .await;
+    assert!(enrolled.ok, "{enrolled:?}");
+    let info = enrolled.broker.unwrap();
+    assert_eq!(info.zone, name("gg.addis.zone.imac"));
+    assert_eq!(info.broker, name("gg.addis.broker.imac"));
+    assert_eq!(info.algorithm, "ml-dsa-65");
+    assert!(!info.revoked);
+
+    // Listing brokers returns the enrolled machine, and `harar:brokers` is never readable as a secret.
+    let listed = ask(&primary, "sami", PrimaryRequest::BrokerList).await.brokers.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].public_key, imac_pk);
+    assert_eq!(refused(&ask(&primary, "sami", PrimaryRequest::Get { key: BROKERS_KEY.into() }).await), "reserved_key");
+
+    // Grant `gg.addis.agent.dalia` a git-forge token role ONLY in `gg.addis.zone.imac`.
+    let role = Role {
+        name: name("gg.addis.role.git-forge"),
+        allows: vec![Permission {
+            verb: Verb::Token,
+            resource: "https://git.addisresearch.com".into(),
+            scopes: vec!["git:read".into(), "git:push".into()],
+        }],
+    };
+    assert!(ask(&primary, "sami", change(PolicyChange::SetRole { role })).await.ok);
+    assert!(
+        ask(
+            &primary,
+            "sami",
+            change(PolicyChange::Bind {
+                binding: Binding {
+                    actor: "gg.addis.agent.dalia".parse().unwrap(),
+                    zone: ZoneMatch::Name("gg.addis.zone.imac".parse().unwrap()),
+                    role: name("gg.addis.role.git-forge"),
+                },
+            }),
+        )
+        .await
+        .ok
+    );
+
+    // Dry-run Decide with explicit zone agrees.
+    let decide_imac = ask(
+        &primary,
+        "sami",
+        PrimaryRequest::Decide {
+            actor: Some(name("gg.addis.agent.dalia")),
+            zone: Some(name("gg.addis.zone.imac")),
+            action: Action::Token {
+                audience: "https://git.addisresearch.com".into(),
+                scopes: vec!["git:push".into()],
+            },
+        },
+    )
+    .await;
+    assert_eq!(decide_imac.decision.as_deref(), Some("allow by gg.addis.role.git-forge"));
+
+    // Signed ES256 and EdDSA broker token requests succeed and carry org, zone, via, txn.
+    for alg in [None, Some(Alg::EdDSA)] {
+        let req = signed_broker_request(
+            &imac_seed,
+            "gg.addis.zone.imac",
+            "gg.addis.broker.imac",
+            "agent-dalia",
+            "gg.addis.agent.dalia",
+            "https://git.addisresearch.com",
+            &["git:push"],
+            now_epoch_seconds(),
+            crate::broker::generate_nonce(),
+            alg,
+        );
+        let expected_txn = req.payload.txn.clone().unwrap();
+        let (status, resp) = primary.handle_broker_token(req).await;
+        assert_eq!(status, 200, "{resp:?}");
+        assert!(resp.ok);
+        let token = resp.token.expect("token");
+        let claims = oidc::verify_identity(
+            &primary.issuer.jwks(),
+            &token,
+            "https://account.addis.gg",
+            "https://git.addisresearch.com",
+            now_epoch_seconds(),
+        )
+        .unwrap();
+        assert_eq!(claims.sub, "gg.addis.agent.dalia");
+        assert_eq!(claims.extra["org"], "gg.addis");
+        assert_eq!(claims.extra["zone"], "gg.addis.zone.imac");
+        assert_eq!(claims.extra["via"], "gg.addis.broker.imac");
+        assert_eq!(claims.extra["txn"], expected_txn);
+        assert!(claims.has_scope("git:push"));
+        assert_eq!(claims.exp - claims.iat, DEFAULT_TOKEN_SECONDS);
+    }
+
+    // Audit log is hash-chained and verifies cleanly.
+    let log = fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    assert!(crate::audit::verify_chain(&log).unwrap() >= 4);
+}
+
+#[tokio::test]
+async fn broker_rejects_tamper_wrong_context_skew_replay_cross_zone_and_revocation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut primary, _) = primary(dir.path()).await;
+
+    let imac_seed = crate::mldsa::generate_seed();
+    let imac_pk = crate::mldsa::public_key_hex(&imac_seed);
+    let simien_seed = crate::mldsa::generate_seed();
+    let simien_pk = crate::mldsa::public_key_hex(&simien_seed);
+
+    // Enrolling the primary's own zone or malformed ML-DSA key is refused.
+    assert_eq!(
+        refused(&ask(&primary, "sami", PrimaryRequest::BrokerEnroll { machine: "bugsy".into(), public_key: imac_pk.clone(), users: BTreeMap::new() }).await),
+        "primary_zone"
+    );
+    assert_eq!(
+        refused(&ask(&primary, "sami", PrimaryRequest::BrokerEnroll { machine: "imac".into(), public_key: "deadbeef".into(), users: BTreeMap::new() }).await),
+        "bad_public_key"
+    );
+
+    assert!(ask(&primary, "sami", PrimaryRequest::BrokerEnroll { machine: "imac".into(), public_key: imac_pk.clone(), users: BTreeMap::new() }).await.ok);
+    // Duplicate enrollment is refused.
+    assert_eq!(
+        refused(&ask(&primary, "sami", PrimaryRequest::BrokerEnroll { machine: "imac".into(), public_key: imac_pk.clone(), users: BTreeMap::new() }).await),
+        "already_enrolled"
+    );
+
+    // Enroll `simien` with a primary-side OS user allowlist.
+    let mut simien_users = BTreeMap::new();
+    simien_users.insert("agent-dalia".into(), name("gg.addis.agent.dalia"));
+    assert!(
+        ask(
+            &primary,
+            "sami",
+            PrimaryRequest::BrokerEnroll {
+                machine: "simien".into(),
+                public_key: simien_pk,
+                users: simien_users,
+            },
+        )
+        .await
+        .ok
+    );
+
+    let role = Role {
+        name: name("gg.addis.role.git"),
+        allows: vec![Permission {
+            verb: Verb::Token,
+            resource: "https://git.addisresearch.com".into(),
+            scopes: vec!["git:push".into()],
+        }],
+    };
+    assert!(ask(&primary, "sami", change(PolicyChange::SetRole { role })).await.ok);
+    for zone in ["gg.addis.zone.imac", "gg.addis.zone.simien"] {
+        assert!(
+            ask(
+                &primary,
+                "sami",
+                change(PolicyChange::Bind {
+                    binding: Binding {
+                        actor: "gg.addis.agent.*".parse().unwrap(),
+                        zone: ZoneMatch::Name(zone.parse().unwrap()),
+                        role: name("gg.addis.role.git"),
+                    },
+                }),
+            )
+            .await
+            .ok
+        );
+    }
+
+    let now = now_epoch_seconds();
+    let fresh_nonce = crate::broker::generate_nonce();
+    let valid = signed_broker_request(
+        &imac_seed,
+        "gg.addis.zone.imac",
+        "gg.addis.broker.imac",
+        "agent-dalia",
+        "gg.addis.agent.dalia",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now,
+        fresh_nonce.clone(),
+        None,
+    );
+
+    // 1. Tampered payload fails ML-DSA verification AND does NOT poison the replay cache.
+    let mut tampered = valid.clone();
+    tampered.payload.actor = name("gg.addis.agent.khalid");
+    let (status, resp) = primary.handle_broker_token(tampered).await;
+    assert_eq!((status, resp.error.as_deref()), (401, Some("invalid_signature")));
+
+    // 2. Wrong FIPS 204 context fails ML-DSA verification.
+    let mut wrong_ctx = valid.clone();
+    wrong_ctx.signature = crate::mldsa::sign_deterministic(&imac_seed, &wrong_ctx.payload.canonical_bytes(), b"wrong.ctx").unwrap();
+    let (status, resp) = primary.handle_broker_token(wrong_ctx).await;
+    assert_eq!((status, resp.error.as_deref()), (401, Some("invalid_signature")));
+
+    // 3. Wrong machine's key fails ML-DSA verification.
+    let wrong_key = signed_broker_request(
+        &simien_seed,
+        "gg.addis.zone.imac",
+        "gg.addis.broker.imac",
+        "agent-dalia",
+        "gg.addis.agent.dalia",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now,
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(wrong_key).await;
+    assert_eq!((status, resp.error.as_deref()), (401, Some("invalid_signature")));
+
+    // 4. Original untampered request with the same nonce STILL succeeds (cache not poisoned!).
+    let (status, resp) = primary.handle_broker_token(valid.clone()).await;
+    assert_eq!(status, 200, "{resp:?}");
+
+    // 5. Replaying that exact valid request is rejected.
+    let (status, resp) = primary.handle_broker_token(valid).await;
+    assert_eq!((status, resp.error.as_deref()), (401, Some("replay_detected")));
+
+    // 6. Timestamp skew > 30s (past or future) is rejected.
+    let skew_now = now_epoch_seconds();
+    for bad_ts in [
+        skew_now - MAX_BROKER_TIMESTAMP_SKEW_SECONDS - 5,
+        skew_now + MAX_BROKER_TIMESTAMP_SKEW_SECONDS + 5,
+    ] {
+        let skewed = signed_broker_request(
+            &imac_seed,
+            "gg.addis.zone.imac",
+            "gg.addis.broker.imac",
+            "agent-dalia",
+            "gg.addis.agent.dalia",
+            "https://git.addisresearch.com",
+            &["git:push"],
+            bad_ts,
+            crate::broker::generate_nonce(),
+            None,
+        );
+        let (status, resp) = primary.handle_broker_token(skewed).await;
+        assert_eq!((status, resp.error.as_deref()), (401, Some("timestamp_skew")));
+    }
+
+    // 7. Cross-zone spoofing: `imac` broker cannot vouch for `bugsy` or `simien` zone!
+    for other_zone in ["gg.addis.zone.bugsy", "gg.addis.zone.simien"] {
+        let spoof = signed_broker_request(
+            &imac_seed,
+            other_zone,
+            "gg.addis.broker.imac",
+            "agent-dalia",
+            "gg.addis.agent.dalia",
+            "https://git.addisresearch.com",
+            &["git:push"],
+            now,
+            crate::broker::generate_nonce(),
+            None,
+        );
+        let (status, resp) = primary.handle_broker_token(spoof).await;
+        assert_eq!((status, resp.error.as_deref()), (403, Some("wrong_broker")));
+    }
+
+    // 8. Unenrolled broker is rejected.
+    let unknown = signed_broker_request(
+        &imac_seed,
+        "gg.addis.zone.ghost",
+        "gg.addis.broker.ghost",
+        "agent-dalia",
+        "gg.addis.agent.dalia",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now,
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(unknown).await;
+    assert_eq!((status, resp.error.as_deref()), (401, Some("unknown_broker")));
+
+    // 9. Ungranted scope is refused by Policy::decide.
+    let bad_scope = signed_broker_request(
+        &imac_seed,
+        "gg.addis.zone.imac",
+        "gg.addis.broker.imac",
+        "agent-dalia",
+        "gg.addis.agent.dalia",
+        "https://git.addisresearch.com",
+        &["git:admin"],
+        now,
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(bad_scope).await;
+    assert_eq!((status, resp.error.as_deref()), (403, Some("no_binding")));
+
+    // 10. Primary-side OS user allowlist on `simien` enforces exact (os_user, actor).
+    let simien_bad = signed_broker_request(
+        &simien_seed,
+        "gg.addis.zone.simien",
+        "gg.addis.broker.simien",
+        "agent-dalia",
+        "gg.addis.agent.khalid",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now,
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(simien_bad).await;
+    assert_eq!((status, resp.error.as_deref()), (403, Some("unmapped_os_user")));
+
+    let simien_ok = signed_broker_request(
+        &simien_seed,
+        "gg.addis.zone.simien",
+        "gg.addis.broker.simien",
+        "agent-dalia",
+        "gg.addis.agent.dalia",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now,
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(simien_ok).await;
+    assert_eq!(status, 200, "{resp:?}");
+
+    // 11. Revoking `imac` immediately stops its broker and revokes its zone.
+    assert!(ask(&primary, "sami", PrimaryRequest::BrokerRevoke { machine: "imac".into() }).await.ok);
+    let after_revoke = signed_broker_request(
+        &imac_seed,
+        "gg.addis.zone.imac",
+        "gg.addis.broker.imac",
+        "agent-dalia",
+        "gg.addis.agent.dalia",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now,
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(after_revoke).await;
+    assert_eq!((status, resp.error.as_deref()), (401, Some("broker_revoked")));
+    // Re-enrolling a revoked machine name is refused.
+    assert_eq!(
+        refused(&ask(&primary, "sami", PrimaryRequest::BrokerEnroll { machine: "imac".into(), public_key: imac_pk, users: BTreeMap::new() }).await),
+        "broker_revoked"
+    );
+
+    // Verify the entire hash-chained audit trail before forcing an audit write failure.
+    let log = fs::read_to_string(dir.path().join("audit.log")).unwrap();
+    assert!(crate::audit::verify_chain(&log).unwrap() > 10);
+
+    // 12. Fail-closed audit: if audit.log cannot be written, no token is handed out.
+    primary.audit_log = dir.path().join("missing/audit.log");
+    let unrecorded = signed_broker_request(
+        &simien_seed,
+        "gg.addis.zone.simien",
+        "gg.addis.broker.simien",
+        "agent-dalia",
+        "gg.addis.agent.dalia",
+        "https://git.addisresearch.com",
+        &["git:push"],
+        now,
+        crate::broker::generate_nonce(),
+        None,
+    );
+    let (status, resp) = primary.handle_broker_token(unrecorded).await;
+    assert_eq!((status, resp.error.as_deref()), (500, Some("audit_failed")));
+    assert!(resp.token.is_none());
 }
