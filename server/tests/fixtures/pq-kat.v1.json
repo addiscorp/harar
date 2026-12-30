@@ -1,0 +1,37 @@
+{
+  "schemaVersion": "addis.pq-kat.v1",
+  "algorithm": "ML-DSA-65",
+  "standard": "FIPS-204",
+  "mode": "pure",
+  "contextHex": "",
+  "jwk": {
+    "kty": "AKP",
+    "alg": "ML-DSA-65",
+    "publicKeyBytes": 1952,
+    "publicKeyBase64UrlLen": 2603,
+    "signatureBytes": 3309
+  },
+  "vectors": [
+    {
+      "id": "mldsa65-seed-0x42",
+      "description": "Shared FIPS 204 ML-DSA-65 keypair, RFC 7638 AKP thumbprint, and DPoP htq digests (seed = [0x42; 32])",
+      "seedHex": "4242424242424242424242424242424242424242424242424242424242424242",
+      "publicKeySha256Base64Url": "L0AEi3ICzx0z4K-I8GleB20A_qW-PSAdZnAhr-CcI8E",
+      "akpJkt": "A6TfoW7-EmyE74rQE_yg7Ygv_TzUEZ6bFbH9-AkGQ1c",
+      "htq": {
+        "empty": "47DEQpj8HBSa-_TImW-5JCeuQeRkm5NMpJWZG3hSuFU",
+        "q=toronto": "e-EttqTgnndwPeLEfGY1rTs7NkkR6N-Xhx1M5Nt4WE8"
+      }
+    },
+    {
+      "id": "mldsa65-seed-0x11-pure-sig",
+      "description": "Deterministic pure FIPS 204 ML-DSA-65 signature KAT (seed = [0x11; 32], ctx = b\"\", deterministic hedged=false)",
+      "seedHex": "1111111111111111111111111111111111111111111111111111111111111111",
+      "publicKeyBase64UrlPrefix": "sfeixgau-fKeeeeBR-m1IhoavdWAsnnU",
+      "akpJkt": "UhdIwuZk9wb1-p2sDrVBif8tlt3lnde6mB3uKG4sZc4",
+      "messageUtf8": "ava-mldsa65-dpop-kat-v1",
+      "signatureSha256Hex": "3b7e1a06c64cac9bed0e2a4b5c61b9ca249c518ec6643e4cd8ebfdc6d0c00a8e",
+      "signatureBase64UrlPrefix": "Hg7kWTZdO0gIMFgYUHbtHZD9HpXHD2WR"
+    }
+  ]
+}

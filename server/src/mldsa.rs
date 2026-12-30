@@ -246,6 +246,64 @@ mod tests {
     }
 
     #[test]
+    fn canonical_pq_kat_v1_json_matches_harar_mldsa65_byte_for_byte() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let kat: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/pq-kat.v1.json")).unwrap();
+        assert_eq!(kat["schemaVersion"], "addis.pq-kat.v1");
+        assert_eq!(kat["algorithm"], "ML-DSA-65");
+
+        // Vector 1: seed = [0x42; 32]
+        let v1 = &kat["vectors"][0];
+        let seed1: [u8; SEED_BYTES] = decode_hex(v1["seedHex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let pk1_bytes = decode_hex(&public_key_hex(&seed1)).unwrap();
+        assert_eq!(pk1_bytes.len(), PUBLIC_KEY_BYTES);
+        let pk1_b64 = URL_SAFE_NO_PAD.encode(&pk1_bytes);
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(&pk1_bytes)),
+            v1["publicKeySha256Base64Url"].as_str().unwrap()
+        );
+        let canonical_jwk1 = format!(r#"{{"alg":"ML-DSA-65","kty":"AKP","pub":"{pk1_b64}"}}"#);
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(canonical_jwk1.as_bytes())),
+            v1["akpJkt"].as_str().unwrap()
+        );
+
+        // Vector 2: seed = [0x11; 32], pure FIPS 204 (ctx = b"")
+        let v2 = &kat["vectors"][1];
+        let seed2: [u8; SEED_BYTES] = decode_hex(v2["seedHex"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let pk2_hex = public_key_hex(&seed2);
+        let pk2_bytes = decode_hex(&pk2_hex).unwrap();
+        let pk2_b64 = URL_SAFE_NO_PAD.encode(&pk2_bytes);
+        assert!(pk2_b64.starts_with(v2["publicKeyBase64UrlPrefix"].as_str().unwrap()));
+        let canonical_jwk2 = format!(r#"{{"alg":"ML-DSA-65","kty":"AKP","pub":"{pk2_b64}"}}"#);
+        assert_eq!(
+            URL_SAFE_NO_PAD.encode(Sha256::digest(canonical_jwk2.as_bytes())),
+            v2["akpJkt"].as_str().unwrap()
+        );
+
+        let msg = v2["messageUtf8"].as_str().unwrap().as_bytes();
+        let sig_hex = sign_deterministic(&seed2, msg, b"").unwrap();
+        let sig_bytes = decode_hex(&sig_hex).unwrap();
+        assert_eq!(sig_bytes.len(), SIGNATURE_BYTES);
+        assert_eq!(
+            encode_hex(Sha256::digest(&sig_bytes).as_slice()),
+            v2["signatureSha256Hex"].as_str().unwrap()
+        );
+        assert!(URL_SAFE_NO_PAD
+            .encode(&sig_bytes)
+            .starts_with(v2["signatureBase64UrlPrefix"].as_str().unwrap()));
+        assert!(verify_signature(&pk2_hex, msg, b"", &sig_hex));
+    }
+
+    #[test]
     fn deterministic_signing_from_fixed_seed_verifies_with_context() {
         let seed = [0x42u8; SEED_BYTES];
         let pk = public_key_hex(&seed);
