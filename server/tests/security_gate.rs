@@ -122,6 +122,54 @@ fn gate3_hostile_client_unauth_bounds_and_audit_hardening() {
 }
 
 #[test]
+fn gate5_workflows_enforce_locked_builds_and_release_sha256_manifest() {
+    let wf_dir = repo_root().join(".github/workflows");
+    let entries: Vec<_> = fs::read_dir(&wf_dir)
+        .expect("read .github/workflows")
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("yml" | "yaml")))
+        .collect();
+    assert!(!entries.is_empty());
+
+    let mut saw_release = false;
+    for path in entries {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let content = fs::read_to_string(&path).expect("read workflow");
+        for (idx, raw) in content.lines().enumerate() {
+            let trimmed = raw.split('#').next().unwrap_or("").trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with("name:")
+                || trimmed.starts_with("- name:")
+                || trimmed.starts_with("uses:")
+                || trimmed.starts_with("- uses:")
+            {
+                continue;
+            }
+            if trimmed.contains("npm install") && !trimmed.contains("npm install -g") && !trimmed.contains("npm install --global") {
+                panic!("{name}:{}: use `npm ci` instead of `npm install`", idx + 1);
+            }
+            if trimmed.contains("bun install") && !trimmed.contains("--frozen-lockfile") {
+                panic!("{name}:{}: `bun install` must pass `--frozen-lockfile`", idx + 1);
+            }
+            for sub in ["cargo build", "cargo test", "cargo clippy", "cargo run"] {
+                if trimmed.contains(sub) && !trimmed.contains("--locked") {
+                    panic!("{name}:{}: `{sub}` must pass `--locked`", idx + 1);
+                }
+            }
+        }
+        if name.to_ascii_lowercase().starts_with("release") {
+            saw_release = true;
+            assert!(
+                content.contains("sha256") && content.contains("release.json"),
+                "{name}: release workflow must generate and verify SHA-256 release.json manifest"
+            );
+        }
+    }
+    assert!(saw_release, "expected release.yml workflow");
+}
+
+#[test]
 fn gate4a_workflows_block_pull_request_target_and_pr_signer_runners() {
     let wf_dir = repo_root().join(".github/workflows");
     let entries: Vec<_> = fs::read_dir(&wf_dir)
